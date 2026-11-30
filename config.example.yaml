@@ -124,8 +124,8 @@ models:
       #   slots: 2
       #   api_key: ''
       #   stream: false
-      #   interface: ''           # свой маршрут; пусто — как в network.upstream
-      #   proxy: ''
+      #   interface: ''           # пусто — как в network.upstream; system — маршрут ОС; happ-tun — VPN; Ethernet — физический адаптер
+      #   proxy: ''               # пусто — как в network.upstream; none — без прокси; socks5h://127.0.0.1:10808 — прокси VPN
       #   drop_params: [mirostat] # не отправлять; отклонённые апстримом LMQ убирает и сам
     defaults:                     # подставляются, если бот их не прислал
       temperature: 0.7

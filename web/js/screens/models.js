@@ -122,8 +122,15 @@ function addModel(ctx) {
   let slotsValue = 1;
   let seq = 0;
 
-  const url = combo('', ENDPOINTS, { placeholder: 'https://api.groq.com/openai/v1', inputmode: 'url', label: t('Адрес'), onChange: () => later() });
+  const url = combo('', ENDPOINTS, { placeholder: 'https://api.groq.com/openai/v1', inputmode: 'url', label: t('Адрес'), onChange: scheduleProbe });
   const key = input('', { type: 'password', placeholder: t('не нужен для локальных'), autocomplete: 'new-password', 'aria-label': t('Ключ') });
+  const iface = combo('', ifaceOptions({}, true), { placeholder: t('как в «Сеть и маршруты»'), label: t('Интерфейс'), onChange: scheduleProbe });
+  const proxy = combo('', proxyOptions({}, true), { placeholder: t('как в «Сеть и маршруты»'), label: t('Прокси'), onChange: scheduleProbe });
+  netOptions().then((n) => {
+    iface.setOptions(ifaceOptions(n, true));
+    proxy.setOptions(proxyOptions(n, true));
+  });
+  const route = () => ({ interface: iface.input.value.trim(), proxy: proxy.input.value.trim() });
   const engine = select(engines.map((e) => ({ value: e.id, label: e.name || e.id })), engines[0] ? engines[0].id : '');
   const status = h('div.probe', { role: 'status', 'aria-live': 'polite' });
   const name = input('', { placeholder: 'qwen3-27b' });
@@ -137,6 +144,8 @@ function addModel(ctx) {
 
   const urlRow = field(t('Адрес'), url, { hint: t('Можно вставить …/v1 — LMQ допишет /chat/completions') });
   const keyRow = field(t('Ключ'), key, { hint: t('Проверяется сразу и сохраняется зашифрованным') });
+  const ifaceRow = field(t('Интерфейс'), iface, { hint: t('Ethernet, happ-tun, IP или system') });
+  const proxyRow = field(t('Прокси'), proxy, { hint: t('socks5://127.0.0.1:10808, http://… или none') });
   const engineRow = field(t('Движок'), engine, { hint: t('Адрес и слоты возьмутся из движка') });
   const slotsRow = field(t('Слоты'), slots, { hint: t('Одновременных запросов (--parallel у llama.cpp)') });
 
@@ -149,21 +158,21 @@ function addModel(ctx) {
     : null;
 
   function paintSource() {
-    urlRow.hidden = keyRow.hidden = source !== 'url';
+    urlRow.hidden = keyRow.hidden = ifaceRow.hidden = proxyRow.hidden = source !== 'url';
     engineRow.hidden = source !== 'engine';
     slotsRow.querySelector('.field__hint').textContent = source === 'engine' ? t('1 — взять --parallel из движка') : t('Одновременных запросов (--parallel у llama.cpp)');
   }
 
   /** Проверка: последний ответ побеждает, устаревшие отбрасываются. */
   async function run() {
-    const body = source === 'engine' ? { engine: engine.value } : { url: url.input.value, api_key: key.value };
+    const my = ++seq;
+    result = null;
     if (source === 'url' && !url.input.value.trim()) {
-      result = null;
       probeLine(status, null);
       setFound([]);
       return;
     }
-    const my = ++seq;
+    const body = source === 'engine' ? { engine: engine.value } : { url: url.input.value, api_key: key.value, ...route() };
     probeLine(status, 'busy');
     let r;
     try {
@@ -178,9 +187,13 @@ function addModel(ctx) {
     if (r.need_key && source === 'url' && !key.value) key.focus();
   }
   const later = debounce(run, 500);
-  url.input.addEventListener('paste', () => setTimeout(run, 0));
-  url.input.addEventListener('change', run);
-  key.addEventListener('input', later);
+  function scheduleProbe() {
+    ++seq;
+    result = null;
+    probeLine(status, null);
+    later();
+  }
+  key.addEventListener('input', scheduleProbe);
   engine.addEventListener('change', run);
 
   function setFound(ids) {
@@ -234,7 +247,7 @@ function addModel(ctx) {
     api_key: source === 'engine' ? '' : key.value.trim(),
     slots: slotsValue || 1,
     engine: source === 'engine' ? engine.value : '',
-    stream: false, timeout: 0, interface: '', proxy: '', drop_params: [],
+    stream: false, timeout: 0, ...(source === 'url' ? route() : { interface: '', proxy: '' }), drop_params: [],
   });
 
   async function create() {
@@ -266,7 +279,7 @@ function addModel(ctx) {
     wide: true,
     body: h('div.mform',
       sourceSwitch,
-      h('div.list', urlRow, keyRow, engineRow),
+      h('div.list', urlRow, keyRow, ifaceRow, proxyRow, engineRow),
       status,
       pickBox,
       h('div.list.mform__lmq', nameRow, slotsRow),
