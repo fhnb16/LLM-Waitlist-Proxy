@@ -71,7 +71,7 @@ lmq-server.exe --home C:\ProgramData\LMQ client add bot              # ключ 
 ### Debian 12
 
 ```bash
-sudo apt install ./lmq_2.8.0-1_amd64.deb
+sudo apt install ./lmq_2.9.1-1_amd64.deb
 sudo systemctl start lmq
 # ключ для бота и токен панели (выполняются от имени службы):
 sudo -u lmq env LMQ_CONFIG_DIR=/etc/lmq LMQ_DATA_DIR=/var/lib/lmq lmq-server client add bot
@@ -179,8 +179,68 @@ Chat Completions, можно вызывать через существующи�
 Владельцы подходящих подписок ChatGPT Pro и Business могут активировать отдельные API-кредиты.
 [Условия получения кредитов](https://developers.openai.com/api/docs/guides/chatgpt-api-credits).
 
-Sign in with ChatGPT позволяет использовать подписку для функций подключённого приложения. Для внешних клиентов
-шлюза используется ключ OpenAI API. [Условия Sign in with ChatGPT](https://openai.com/policies/sign-in-with-chatgpt-terms/).
+### Подписка ChatGPT как апстрим
+
+Модели подписки ChatGPT (Plus, Pro, Business) можно подключить апстримом без ключа API. LMQ входит в аккаунт
+так же, как Codex CLI, и обращается к бэкенду Codex (`https://chatgpt.com/backend-api/codex/responses`).
+
+**Только для своих запросов.** [Условия Sign in with ChatGPT](https://openai.com/policies/sign-in-with-chatgpt-terms/)
+разрешают тратить подписку только на запросы её владельца. Её нельзя использовать, чтобы:
+
+- отвечать другим людям;
+- раздавать доступ к моделям как API;
+- чередовать аккаунты в обход лимитов.
+
+Поэтому в LMQ входит один аккаунт, и вход в другой заменяет прежний. Если ботом пользуются другие, подключите
+ключ OpenAI API (см. выше).
+
+**Как подключить**
+
+1. Войдите в аккаунт: в панели «Модели» → «Добавить» → «Подписка ChatGPT» → «Войти через ChatGPT», в окне
+   LMQ — «Модели» → «Подписка ChatGPT». Есть три способа входа:
+   - **через браузер** — откроется страница входа OpenAI, после входа браузер вернётся на
+     `http://localhost:1455/auth/callback`, и LMQ примет его сам;
+   - **вставкой адреса** — если LMQ работает на другой машине или порт 1455 занят, после входа скопируйте адрес
+     из строки браузера в окно входа;
+   - **по коду** — для сервера без браузера: LMQ покажет код, его вводят на `auth.openai.com/codex/device` с
+     любого устройства. Код устройства, возможно, придётся сначала разрешить в настройках безопасности ChatGPT.
+2. Отметьте модели подписки, например `gpt-5.5`: LMQ получит их список у бэкенда, как и у обычного сервера.
+
+В настройках такой апстрим выглядит так:
+
+```yaml
+models:
+  gpt-5.5:
+    upstreams:
+      - provider: chatgpt     # url пуст — бэкенд Codex
+        model: gpt-5.5
+        slots: 1
+```
+
+**Как LMQ работает с подпиской**
+
+- Запрос Chat Completions LMQ переводит в Responses API, ответ — обратно, бот разницы не видит.
+- Работают картинки, `tools`, `reasoning_effort` и `response_format`.
+- `temperature`, `max_tokens` и другие параметры выборки подписка не принимает, LMQ их не отправляет.
+- Токены лежат в `chatgpt.json` в папке настроек, зашифрованными (`enc:`). LMQ обновляет их сам.
+- Пока входа нет или OpenAI отклонил обновление токена («нужен вход»), апстрим ChatGPT заданий не берёт. Они
+  ждут в очереди, как при остановленном движке, или уходят на другой апстрим модели.
+- Лимиты подписки (окно 5 ч и неделя) приходят в заголовках ответов. Их видно на обзоре, в «Моделях» и в
+  метриках `chatgpt_limit_used_percent` и `chatgpt_requests_total`.
+- Исчерпанный лимит — это ошибка 429 с временем сброса. Задание уходит резервной модели, если она задана.
+
+Для тестов адреса OpenAI можно подменить переменными `LMQ_CHATGPT_ISSUER` (сервер входа) и `LMQ_CHATGPT_BASE`
+(бэкенд Codex).
+
+Панель управляет входом через admin API:
+
+- `GET /admin/api/chatgpt` — аккаунт и ход входа;
+- `POST /admin/api/chatgpt/login` с `{"mode":"browser"|"device"}` — начать вход;
+- `DELETE /admin/api/chatgpt/login` — отменить вход;
+- `POST /admin/api/chatgpt/login/paste` с `{"url":…}` — завершить вход адресом из браузера;
+- `GET /admin/api/chatgpt/models` — модели подписки;
+- `POST /admin/api/chatgpt/accounts/{id}/refresh` — проверить вход;
+- `DELETE /admin/api/chatgpt/accounts/{id}` — выйти.
 
 Как LMQ управляет движком:
 

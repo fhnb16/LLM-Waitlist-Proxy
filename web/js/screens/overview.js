@@ -4,6 +4,7 @@ import { lineChart, barChart, sparkline, bucketLabels } from '../charts.js';
 import { h, clear, hero, group, list, cell, segmented, cstate, meter, fmt, navBtn, toast, errorToast, btn } from '../ui.js';
 import { store, on } from '../store.js';
 import { relayStatRows, socksStatRows } from './settings.js';
+import { accountLabel, limitsText } from '../chatgpt.js';
 
 const RANGES = ['5m', '1h', '24h', '7d', '30d'];
 let range = (() => {
@@ -171,6 +172,15 @@ export async function render(ctx) {
         cell({ label: r.url || t('API не слушает'), value: r.route, wrap: true, onClick: () => ctx.go('#/settings/tg_relay') }),
         ...relayStatRows(r),
       )));
+    }
+    if (o.chatgpt && o.chatgpt.accounts.length) {
+      relay.append(group(t('Подписка ChatGPT'), list(...o.chatgpt.accounts.map((a) => cell({
+        label: accountLabel(a),
+        value: [limitsText(a), t('запросов {n}', { n: fmt.num(a.usage.requests) })].join(' · '),
+        wrap: true,
+        extra: a.needs_login ? cstate(t('нужен вход'), 'bad') : null,
+        onClick: () => ctx.go('#/models'),
+      })))));
     }
     if (o.socks) {
       const s = o.socks;

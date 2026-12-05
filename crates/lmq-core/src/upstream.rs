@@ -46,12 +46,14 @@ pub enum UpErr {
     Cancelled,
     /// Ответ не разобран.
     Bad(String),
+    /// Нет действующего входа (подписка ChatGPT): другой апстрим может быть в порядке.
+    Auth(String),
 }
 
 impl UpErr {
     /// Переходить ли к следующему апстриму (§5.4: ошибка соединения или 5xx).
     pub fn failover(&self) -> bool {
-        matches!(self, UpErr::Connect(_) | UpErr::Bad(_)) || matches!(self, UpErr::Status(s, _) if *s >= 500)
+        matches!(self, UpErr::Connect(_) | UpErr::Bad(_) | UpErr::Auth(_)) || matches!(self, UpErr::Status(s, _) if *s >= 500)
     }
 
     pub fn message(&self) -> String {
@@ -62,6 +64,7 @@ impl UpErr {
             UpErr::Timeout(t) => format!("upstream timeout after {t}s"),
             UpErr::Cancelled => "cancelled".into(),
             UpErr::Bad(e) => format!("bad upstream response: {e}"),
+            UpErr::Auth(e) => e.clone(),
         }
     }
 }
@@ -168,15 +171,19 @@ pub fn shrink_data_urls(v: &Value) -> Value {
 /// Эти поля без модели не обойдутся — их не убираем, даже если апстрим ругается.
 const ESSENTIAL: &[&str] = &["model", "messages", "prompt", "stream"];
 
-fn truncate(s: &str, n: usize) -> String {
+pub(crate) fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
 }
 
-/// Сообщение об ошибке апстрима: `error.message`, если есть, иначе начало тела.
+/// Сообщение об ошибке апстрима: `error.message` или `detail` (FastAPI), если есть, иначе начало тела.
 fn error_message(body: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.get("message").and_then(Value::as_str).map(String::from).or_else(|| e.as_str().map(String::from))))
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message").and_then(Value::as_str).map(String::from).or_else(|| e.as_str().map(String::from)))
+                .or_else(|| v.get("detail").and_then(Value::as_str).map(String::from))
+        })
         .unwrap_or_else(|| truncate(body.trim(), 300))
 }
 
@@ -268,7 +275,7 @@ pub async fn call(
     res.map(|(body, text, usage)| UpOk { body, text, usage, latency_ms: started.elapsed().as_millis() as i64 })
 }
 
-fn short_reqwest(e: &reqwest::Error) -> String {
+pub(crate) fn short_reqwest(e: &reqwest::Error) -> String {
     truncate(&crate::netdiag::error_chain(e), 600)
 }
 

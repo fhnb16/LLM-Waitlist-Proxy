@@ -73,6 +73,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/admin/api/upstreams/{id}/reset", post(upstream_reset))
         .route("/admin/api/models/{name}/upstreams/{index}/models", get(upstream_models))
         .route("/admin/api/upstreams/probe", post(upstream_probe))
+        .route("/admin/api/chatgpt", get(chatgpt_get))
+        .route("/admin/api/chatgpt/login", post(chatgpt_login).delete(chatgpt_cancel))
+        .route("/admin/api/chatgpt/login/paste", post(chatgpt_paste))
+        .route("/admin/api/chatgpt/models", get(chatgpt_models))
+        .route("/admin/api/chatgpt/accounts/{id}", delete(chatgpt_logout))
+        .route("/admin/api/chatgpt/accounts/{id}/refresh", post(chatgpt_refresh))
         .route("/admin/api/network", get(network_get))
         .route("/admin/api/network/check", post(network_check))
         .route("/admin/api/tg-relay", get(tg_relay_get))
@@ -455,6 +461,53 @@ async fn upstream_models(State(app): State<AppState>, Path((name, index)): Path<
 
 async fn upstream_probe(State(app): State<AppState>, body: Option<Json<svc::UpstreamProbe>>) -> Json<Value> {
     Json(svc::probe_upstream(&app, body.map(|Json(b)| b).unwrap_or_default()).await)
+}
+
+// ---------------------------------------------------------------- ChatGPT
+
+async fn chatgpt_get(State(app): State<AppState>) -> Json<Value> {
+    Json(svc::chatgpt_view(&app))
+}
+
+#[derive(Deserialize, Default)]
+struct ChatGptLoginReq {
+    /// `browser` (по умолчанию) | `device`.
+    #[serde(default)]
+    mode: String,
+}
+
+async fn chatgpt_login(State(app): State<AppState>, body: Option<Json<ChatGptLoginReq>>) -> R<Json<Value>> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    svc::chatgpt_login(&app, &req.mode).await.map(Json).map_err(|e| ApiError::new(502, e.to_string()))
+}
+
+async fn chatgpt_cancel(State(app): State<AppState>) -> Json<Value> {
+    svc::chatgpt_cancel(&app);
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct ChatGptPasteReq {
+    url: String,
+}
+
+async fn chatgpt_paste(State(app): State<AppState>, Json(req): Json<ChatGptPasteReq>) -> R<Json<Value>> {
+    svc::chatgpt_paste(&app, &req.url).await.map(Json).map_err(|e| ApiError::new(400, e.to_string()))
+}
+
+async fn chatgpt_models(State(app): State<AppState>) -> R<Json<Value>> {
+    let items = svc::chatgpt_models(&app).await.map_err(|e| ApiError::new(502, e.to_string()))?;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn chatgpt_logout(State(app): State<AppState>, Path(id): Path<String>) -> R<Json<Value>> {
+    svc::chatgpt_logout(&app, &id).map_err(|e| ApiError::new(404, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn chatgpt_refresh(State(app): State<AppState>, Path(id): Path<String>) -> R<Json<Value>> {
+    svc::chatgpt_refresh(&app, &id).await.map_err(|e| ApiError::new(502, e.to_string()))?;
+    Ok(Json(svc::chatgpt_view(&app)))
 }
 
 // ---------------------------------------------------------------- сеть

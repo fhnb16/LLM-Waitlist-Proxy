@@ -53,6 +53,8 @@ LMQ — сервер очереди между Telegram-ботом UniversalBot 
   `gpu.rs` (NVML, фича `gpu`), `updates.rs` (minisign), `authenticode.rs` (подпись установщика обновления), `telegram.rs` (протокол 1, выключен по умолчанию),
   `tgrelay.rs` (реле Telegram Bot API на адресе API, выключено по умолчанию),
   `socks.rs` (SOCKS5-прокси с выходом через выбранный интерфейс, выключен по умолчанию),
+  `chatgpt.rs` (подписка ChatGPT как апстрим: вход OAuth как у Codex CLI, токены в `chatgpt.json`, перевод
+  Chat Completions ↔ Responses; аккаунт один — условия Sign in with ChatGPT),
   `themes.rs`, `assets.rs` (вшитая панель), `crypto.rs`, `logging.rs`, `debug.rs` (приёмник колбэков).
 
 ## Сборка и запуск

@@ -1,6 +1,6 @@
 // Состояние окна (заполняет Rust) и действия (обрабатывает Rust).
 
-import { Kpi, Chart, ModelRow, RunRow, JobRow, EngineRow, LogLine, ClientRow, GpuRow, FieldRow, BannerRow, LinkRow } from "types.slint";
+import { Kpi, Chart, ModelRow, RunRow, JobRow, EngineRow, LogLine, ClientRow, GpuRow, FieldRow, BannerRow, LinkRow, AccountRow } from "types.slint";
 
 export global UiData {
     in-out property <int> page;
@@ -20,6 +20,12 @@ export global UiData {
     in property <[RunRow]> relay;
     in property <[RunRow]> socks;
     in property <[GpuRow]> gpus;
+
+    // Аккаунты ChatGPT
+    in property <[AccountRow]> chatgpt;
+    // Идущий вход или его итог; пусто — входа нет.
+    in property <string> chatgpt-status;
+    in property <bool> chatgpt-waiting;
 
     // Очередь
     in-out property <int> job-filter;
@@ -104,6 +110,11 @@ export global UiActions {
 
     callback model-test(string);
     callback model-toggle(string, bool);
+
+    callback chatgpt-login();
+    callback chatgpt-cancel();
+    callback chatgpt-refresh(string);
+    callback chatgpt-logout(string);
 
     callback engine-select(int);
     callback engine-start(string);

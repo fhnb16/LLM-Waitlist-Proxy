@@ -871,3 +871,118 @@ async fn updates_state_and_defaults() {
     let u = &env.core.app.settings().updates;
     assert!(u.auto_check && u.auto_download && !u.auto_install);
 }
+
+/// Подписка ChatGPT: вход по коду устройства (сервер входа — wiremock), задание уходит в бэкенд
+/// Codex переводом Chat Completions → Responses, просроченный токен обновляется, лимиты из
+/// заголовков видны в панели, выход стирает токены.
+#[tokio::test]
+async fn chatgpt_device_login_and_upstream() {
+    use base64::Engine as _;
+    use wiremock::matchers::{body_string_contains, header, path, query_param};
+    let b64 = |v: serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let jwt = |claims: serde_json::Value| format!("{}.{}.sig", b64(json!({"alg": "none"})), b64(claims));
+    let id_token = jwt(json!({"email": "me@example.com", "https://api.openai.com/auth": {"chatgpt_account_id": "acc-42", "chatgpt_plan_type": "plus"}}));
+    let expired = jwt(json!({"exp": 1}));
+    let fresh = jwt(json!({"exp": 4_000_000_000i64}));
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/deviceauth/usercode"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_auth_id": "dev-1", "user_code": "ABCD-EFGH", "interval": "1"})))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/deviceauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"authorization_code": "code-1", "code_verifier": "ver-1", "code_challenge": "ch"})))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("grant_type=authorization_code"))
+        .and(body_string_contains("code_verifier=ver-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": expired, "id_token": id_token, "refresh_token": "rt-1"})))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"grant_type\":\"refresh_token\""))
+        .and(body_string_contains("rt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": fresh, "refresh_token": "rt-2"})))
+        .mount(&s)
+        .await;
+    let sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"total_tokens\":11}}}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/backend-api/codex/responses"))
+        .and(header("authorization", format!("Bearer {fresh}").as_str()))
+        .and(header("chatgpt-account-id", "acc-42"))
+        .respond_with(ResponseTemplate::new(200).insert_header("x-codex-primary-used-percent", "7").set_body_raw(sse, "text/event-stream"))
+        .mount(&s)
+        .await;
+    // Как настоящий бэкенд: модели отдаются только клиенту не старше их `minimal_client_version`,
+    // служебные — со `visibility: hide`.
+    let listed = json!({"models": [
+        {"slug": "gpt-5.5", "display_name": "GPT-5.5", "priority": 1, "visibility": "list", "minimal_client_version": "0.166.0", "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]},
+        {"slug": "codex-auto-review", "visibility": "hide", "minimal_client_version": "0.98.0"}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/backend-api/codex/models"))
+        .and(query_param("client_version", "99.0.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(listed))
+        .mount(&s)
+        .await;
+    let base = format!("{}/backend-api/codex", s.uri());
+    let models = format!("  m:\n    upstreams:\n      - provider: chatgpt\n        url: {base}\n        model: gpt-5.5\n");
+    let env = start(&models, &[("LMQ_CHATGPT_ISSUER", &s.uri()), ("LMQ_CHATGPT_BASE", &base)], bot_ok().await).await;
+    assert_eq!(env.core.app.routing().models["m"].upstreams[0].url, format!("{base}/responses"));
+
+    let (st, _, v) = call(&env.admin, "POST", "/admin/api/chatgpt/login", Some(ADMIN), Some(json!({"mode": "device"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["user_code"], "ABCD-EFGH");
+    assert_eq!(v["url"], format!("{}/codex/device", s.uri()));
+    assert!(wait_for(Duration::from_secs(10), || async { !env.core.app.chatgpt.is_empty() }).await, "вход по коду не завершился");
+    let (_, _, v) = call(&env.admin, "GET", "/admin/api/chatgpt", Some(ADMIN), None).await;
+    assert_eq!(v["accounts"][0]["email"], "me@example.com", "{v}");
+    assert_eq!(v["accounts"][0]["plan"], "plus");
+    assert_eq!(v["accounts"][0]["upstreams"][0], "m#0");
+    assert_eq!(v["login"]["done"], "me@example.com");
+    let raw = std::fs::read_to_string(env.dir.path().join("cfg").join("chatgpt.json")).unwrap();
+    assert!(!raw.contains("rt-1") && raw.contains("enc:"), "токены на диске не зашифрованы");
+
+    // Задание: системное сообщение — developer, параметры выборки не уходят, токен обновлён.
+    let req = json!({"model": "m", "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "ping"}], "temperature": 0.3, "max_tokens": 50});
+    let (st, _, body) = call(&env.router, "POST", "/v1/chat/completions", Some(KEY), Some(req)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello");
+    assert_eq!(body["usage"]["prompt_tokens"], 9);
+    let sent = s.received_requests().await.unwrap();
+    let r = sent.iter().rev().find(|r| r.url.path().ends_with("/responses")).expect("запрос к бэкенду");
+    let b: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!((b["model"].as_str(), b["store"].as_bool(), b["stream"].as_bool()), (Some("gpt-5.5"), Some(false), Some(true)));
+    assert_eq!(b["input"][0]["role"], "developer");
+    assert!(b.get("temperature").is_none() && b.get("max_tokens").is_none(), "{b}");
+    let acc = &env.core.app.chatgpt.views()[0];
+    assert_eq!((acc.usage.requests, acc.usage.input_tokens), (1, 9));
+    assert_eq!(acc.limits.as_ref().and_then(|l| l.primary.as_ref()).map(|p| p.used_percent), Some(7.0));
+
+    let (st, _, v) = call(&env.admin, "GET", "/admin/api/chatgpt/models", Some(ADMIN), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().map(Vec::len), Some(1), "служебная модель попала в список: {v}");
+    assert_eq!(v["items"][0]["slug"], "gpt-5.5");
+    assert_eq!(v["items"][0]["efforts"], json!(["low", "high"]));
+    let (_, _, p) = call(&env.admin, "POST", "/admin/api/upstreams/probe", Some(ADMIN), Some(json!({"provider": "chatgpt", "url": base}))).await;
+    assert_eq!(p["ok"], true, "{p}");
+
+    // Аккаунт один: вход в другой заменил бы этот. Выход — апстрим не берёт заданий до нового входа.
+    let up = env.core.app.routing().models["m"].upstreams[0].clone();
+    assert!(lmq_core::dispatcher::upstream_usable(&env.core.app, &up));
+    let (st, _, _) = call(&env.admin, "DELETE", "/admin/api/chatgpt/accounts/acc-42", Some(ADMIN), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(env.core.app.chatgpt.is_empty());
+    assert!(!lmq_core::dispatcher::upstream_usable(&env.core.app, &up), "апстрим без входа не должен брать задания");
+    let (_, _, p) = call(&env.admin, "POST", "/admin/api/upstreams/probe", Some(ADMIN), Some(json!({"provider": "chatgpt"}))).await;
+    assert_eq!((p["ok"].as_bool(), p["need_login"].as_bool()), (Some(false), Some(true)), "{p}");
+}

@@ -395,12 +395,26 @@ impl Default for ModelCfg {
     }
 }
 
+/// Откуда апстрим берёт ответы.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    /// OpenAI-совместимый сервер по адресу `url`.
+    #[default]
+    Openai,
+    /// Модели подписки ChatGPT через бэкенд Codex; вход — в панели («Аккаунты ChatGPT»).
+    Chatgpt,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UpstreamCfg {
     /// Подпись в UI и журнале. Пусто — `<модель>#<номер>`.
     pub name: String,
-    /// Полный адрес `…/v1/chat/completions`. Может быть пустым, если указан `engine`.
+    /// `openai` (по умолчанию) или `chatgpt`.
+    pub provider: Provider,
+    /// Полный адрес `…/v1/chat/completions`. Может быть пустым, если указан `engine`
+    /// или `provider: chatgpt` (тогда — бэкенд Codex).
     pub url: String,
     /// Имя, которое ждёт апстрим. Пусто — ключ модели.
     pub model: String,
@@ -427,6 +441,7 @@ impl Default for UpstreamCfg {
     fn default() -> Self {
         Self {
             name: String::new(),
+            provider: Provider::Openai,
             url: String::new(),
             model: String::new(),
             api_key: String::new(),

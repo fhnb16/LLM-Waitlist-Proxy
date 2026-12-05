@@ -15,7 +15,7 @@ use lmq_core::store::JobRow as CoreJob;
 use slint::{ModelRc, SharedString, VecModel};
 
 use super::i18n::{is_en, t, tf, tn};
-use super::{BannerRow, Chart, ClientRow, EngineRow, GpuRow, JobRow, Kpi, LogLine, ModelRow, RunRow, UpstreamRow};
+use super::{AccountRow, BannerRow, Chart, ClientRow, EngineRow, GpuRow, JobRow, Kpi, LogLine, ModelRow, RunRow, UpstreamRow};
 
 pub fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
@@ -632,6 +632,81 @@ pub fn models(o: &Overview, s: &Settings, tests: &Tests) -> Vec<ModelRow> {
         });
     }
     rows
+}
+
+/// Длина окна лимита: «5 ч», «неделя».
+fn window_name(minutes: Option<i64>) -> String {
+    match minutes {
+        None | Some(0) => t("окно"),
+        Some(10080) => t("неделя"),
+        Some(m) if m % 1440 == 0 => tf("{n} д", &[("n", &(m / 1440))]),
+        Some(m) if m % 60 == 0 => tf("{n} ч", &[("n", &(m / 60))]),
+        Some(m) => tf("{n} мин", &[("n", &m)]),
+    }
+}
+
+/// Лимиты подписки одной строкой: «5 ч 23% · сброс через 2 ч · неделя 41%».
+fn limits_text(l: Option<&lmq_core::chatgpt::Limits>, now: i64) -> String {
+    let Some(l) = l else { return t("лимиты придут с первым ответом") };
+    [&l.primary, &l.secondary]
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            let mut s = format!("{} {}%", window_name(w.window_minutes), fmt::num(Some(w.used_percent), 0));
+            if let Some(r) = w.resets_at.filter(|r| *r > now) {
+                s.push_str(" · ");
+                s.push_str(&tf("сброс через {t}", &[("t", &fmt::ms(Some((r - now) as f64)))]));
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Аккаунты ChatGPT, строка о входе (идущем или завершённом) и идёт ли вход.
+pub fn chatgpt(o: &Overview) -> (Vec<AccountRow>, String, bool) {
+    let rows = o
+        .chatgpt
+        .accounts
+        .iter()
+        .map(|a| {
+            let used = a.limits.as_ref().map(|l| [&l.primary, &l.secondary].into_iter().flatten().map(|w| w.used_percent).fold(0.0, f64::max)).unwrap_or(0.0);
+            let (kind, state) = if a.needs_login {
+                ("bad", t("нужен вход"))
+            } else if used >= 100.0 {
+                ("bad", t("лимит исчерпан"))
+            } else {
+                ("ok", if a.plan.is_empty() { t("вход выполнен") } else { a.plan.clone() })
+            };
+            let u = &a.usage;
+            let mut meta = vec![tf("запросов {n}", &[("n", &u.requests)])];
+            if u.errors > 0 {
+                meta.push(tf("ошибок {n}", &[("n", &u.errors)]));
+            }
+            AccountRow {
+                id: ss(&a.id),
+                title: ss(if a.email.is_empty() { &a.id } else { &a.email }),
+                kind: ss(kind),
+                state: ss(state),
+                limits: ss(limits_text(a.limits.as_ref(), o.now)),
+                meta: ss(meta.join(" · ")),
+            }
+        })
+        .collect();
+    let (status, waiting) = match &o.chatgpt.login {
+        None => (String::new(), false),
+        Some(l) => match (&l.done, &l.error) {
+            (Some(a), _) => (tf("Вошли: {a}", &[("a", a)]), false),
+            (_, Some(e)) => (e.clone(), false),
+            _ if !l.active => (String::new(), false),
+            _ if l.kind == "device" => {
+                (tf("Введите код {code} на странице {url}", &[("code", &l.user_code.clone().unwrap_or_default()), ("url", &l.url)]), true)
+            }
+            _ if l.listening => (t("Ждём вход в браузере: страница входа OpenAI открыта"), true),
+            _ => (t("Порт 1455 занят — завершите вход в панели, вставив адрес из браузера"), true),
+        },
+    };
+    (rows, status, waiting)
 }
 
 pub fn running(o: &Overview) -> Vec<RunRow> {

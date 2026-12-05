@@ -15,6 +15,7 @@
 *.sqlite-shm
 *.sqlite-wal
 secrets.bin
+chatgpt.json
 settings.yaml.bak
 
 # Редакторы и ОС

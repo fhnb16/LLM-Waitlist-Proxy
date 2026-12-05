@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::config::{BreakerCfg, EngineCfg, EngineKind, ModelCfg, RouteCfg, Settings};
+use crate::config::{BreakerCfg, EngineCfg, EngineKind, ModelCfg, Provider, RouteCfg, Settings};
 use crate::util::now_ms;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -169,6 +169,7 @@ pub struct UpstreamRt {
     pub id: String,
     pub model: String,
     pub index: usize,
+    pub provider: Provider,
     pub url: String,
     /// Имя модели, которое ждёт апстрим.
     pub target_model: String,
@@ -192,10 +193,10 @@ impl UpstreamRt {
         self.slots.saturating_sub(self.sem.available_permits() as u32)
     }
 
-    /// `…/v1/chat/completions` → `…/v1`.
+    /// `…/v1/chat/completions` → `…/v1`; у ChatGPT `…/codex/responses` → `…/codex`.
     pub fn base_url(&self) -> String {
         let u = self.url.trim_end_matches('/');
-        u.strip_suffix("/chat/completions").unwrap_or(u).to_string()
+        u.strip_suffix("/chat/completions").or_else(|| u.strip_suffix("/responses")).unwrap_or(u).to_string()
     }
 }
 
@@ -282,8 +283,10 @@ impl Routing {
             let mut ups = Vec::new();
             for (i, u) in m.upstreams.iter().enumerate() {
                 let id = if u.name.trim().is_empty() { format!("{name}#{i}") } else { u.name.trim().to_string() };
-                let engine = s.engines.iter().find(|e| !u.engine.is_empty() && e.id == u.engine);
+                let chatgpt = u.provider == Provider::Chatgpt;
+                let engine = s.engines.iter().find(|e| !chatgpt && !u.engine.is_empty() && e.id == u.engine);
                 let (url, slots) = match engine {
+                    None if chatgpt => (crate::chatgpt::responses_url(&u.url), u.slots.max(1)),
                     Some(e) => {
                         let (eu, es) = engine_endpoint(e);
                         (if u.url.trim().is_empty() { eu } else { chat_url(&u.url) }, if u.slots > 1 { u.slots } else { es })
@@ -303,13 +306,14 @@ impl Routing {
                     id,
                     model: name.clone(),
                     index: i,
+                    provider: u.provider,
                     url,
                     target_model: if u.model.trim().is_empty() { name.clone() } else { u.model.trim().to_string() },
                     api_key: u.api_key.clone(),
                     slots,
                     stream: u.stream,
                     timeout: (u.timeout > 0).then(|| Duration::from_secs(u.timeout)),
-                    engine: (!u.engine.is_empty()).then(|| u.engine.clone()),
+                    engine: (!chatgpt && !u.engine.is_empty()).then(|| u.engine.clone()),
                     sem,
                     health,
                     route,

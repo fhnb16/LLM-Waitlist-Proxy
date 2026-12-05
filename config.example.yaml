@@ -141,6 +141,15 @@ models:
       - url: http://127.0.0.1:8081/v1/chat/completions
         model: gpt-oss-20b
         slots: 1
+  # Модель подписки ChatGPT. Вход — в панели («Модели» → «Добавить» → «Подписка ChatGPT»),
+  # токены лежат зашифрованными в chatgpt.json рядом с settings.yaml. Аккаунт в LMQ один.
+  # Только для своих запросов: условия Sign in with ChatGPT не разрешают отвечать подпиской
+  # другим людям — для бота, которым пользуются другие, нужен ключ OpenAI API.
+  # gpt-5.5:
+  #   upstreams:
+  #     - provider: chatgpt       # openai (по умолчанию) | chatgpt
+  #       model: gpt-5.5          # url пуст — бэкенд Codex https://chatgpt.com/backend-api/codex
+  #       slots: 1                # temperature, max_tokens и прочую выборку подписка не принимает
 
 # Алиасы видны в /v1/models; в колбэке приходит фактическая модель.
 aliases:

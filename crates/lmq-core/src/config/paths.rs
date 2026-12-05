@@ -79,6 +79,11 @@ impl AppPaths {
         self.config_dir.join("active-profile")
     }
 
+    /// Аккаунты ChatGPT (токены зашифрованы мастер-ключом). Общие для всех профилей.
+    pub fn chatgpt_file(&self) -> PathBuf {
+        self.config_dir.join("chatgpt.json")
+    }
+
     pub fn default_db(&self) -> PathBuf {
         self.data_dir.join("queue.sqlite")
     }

@@ -11,6 +11,7 @@ pub mod app;
 pub mod assets;
 pub mod authenticode;
 pub mod callback;
+pub mod chatgpt;
 pub mod config;
 pub mod crypto;
 pub mod debug;

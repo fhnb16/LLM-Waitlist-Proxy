@@ -467,3 +467,24 @@ msgstr "Install updates automatically"
 
 msgid "Когда очередь пуста, и только с подписью Windows. LMQ перезапустится в трее"
 msgstr "When the queue is empty, and only with a Windows signature. LMQ restarts in the tray"
+
+msgid "Подписка ChatGPT"
+msgstr "ChatGPT subscription"
+
+msgid "Модели подписки как апстримы, только для своих запросов"
+msgstr "Subscription models as upstreams, for your own requests only"
+
+msgid "Сменить аккаунт"
+msgstr "Switch account"
+
+msgid "Войти через ChatGPT"
+msgstr "Sign in with ChatGPT"
+
+msgid "Отменить вход"
+msgstr "Cancel sign-in"
+
+msgid "Проверить вход"
+msgstr "Check sign-in"
+
+msgid "Выйти"
+msgstr "Sign out"

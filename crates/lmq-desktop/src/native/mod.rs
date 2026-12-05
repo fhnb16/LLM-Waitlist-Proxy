@@ -246,6 +246,10 @@ fn paint_overview(s: &mut State, ui: &AppWindow, engines: &[lmq_core::engines::E
         g.set_wait_hist(view::wait_hist(se));
     }
     g.set_models(model(view::models(o, &settings, &s.tests)));
+    let (accounts, login, waiting) = view::chatgpt(o);
+    g.set_chatgpt(model(accounts));
+    g.set_chatgpt_status(login.into());
+    g.set_chatgpt_waiting(waiting);
     g.set_running(model(view::running(o)));
     g.set_engines(model(view::engines(engines, o.now)));
     g.set_relay(model(view::relay(o)));
@@ -829,6 +833,66 @@ fn wire_actions(ui: &AppWindow, d: &Arc<Desktop>) {
                     paint_overview(s, ui, &engines);
                 });
             });
+        });
+    });
+    // Аккаунты ChatGPT: вход через браузер (возврат на localhost:1455), проверка, выход.
+    a.on_chatgpt_login(|| {
+        on_ui_now(|s, _| {
+            let app = s.d.app.clone();
+            s.d.rt.spawn(async move {
+                let r = admin::chatgpt_login(&app, "browser").await;
+                on_ui(move |s, ui| {
+                    match r {
+                        Ok(v) => {
+                            if let Some(url) = v["url"].as_str() {
+                                s.d.open_url(url);
+                            }
+                        }
+                        Err(e) => toast(s, ui, format!("{e:#}"), "bad"),
+                    }
+                    refresh_overview(&s.d, false, ui.global::<UiData>().get_range());
+                });
+            });
+        });
+    });
+    a.on_chatgpt_cancel(|| {
+        on_ui_now(|s, ui| {
+            admin::chatgpt_cancel(&s.d.app);
+            refresh_overview(&s.d, false, ui.global::<UiData>().get_range());
+        });
+    });
+    a.on_chatgpt_refresh(|id| {
+        on_ui_now(|s, _| {
+            let app = s.d.app.clone();
+            let id = id.to_string();
+            s.d.rt.spawn(async move {
+                let r = admin::chatgpt_refresh(&app, &id).await;
+                toast_result(r, t("Вход действует"));
+                on_ui(|s, ui| refresh_overview(&s.d, false, ui.global::<UiData>().get_range()));
+            });
+        });
+    });
+    a.on_chatgpt_logout(|id| {
+        on_ui_now(|s, ui| {
+            let d = s.d.clone();
+            let id = id.to_string();
+            let label = s
+                .overview
+                .as_ref()
+                .and_then(|o| o.chatgpt.accounts.iter().find(|a| a.id == id))
+                .map(|a| if a.email.is_empty() { a.id.clone() } else { a.email.clone() });
+            confirm(
+                s,
+                ui,
+                tf("Выйти из {a}?", &[("a", &label.unwrap_or_else(|| id.clone()))]),
+                t("Токены аккаунта будут удалены с этой машины."),
+                t("Выйти"),
+                move || {
+                    let r = admin::chatgpt_logout(&d.app, &id);
+                    toast_result(r, t("Вы вышли из аккаунта"));
+                    on_ui(|s, ui| refresh_overview(&s.d, false, ui.global::<UiData>().get_range()));
+                },
+            );
         });
     });
     a.on_model_toggle(|name, on| {

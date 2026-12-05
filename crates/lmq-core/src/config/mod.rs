@@ -362,7 +362,14 @@ pub fn validate(s: &Settings) -> Vec<String> {
             e.push(format!("models.{name}: нет апстримов"));
         }
         for (i, u) in m.upstreams.iter().enumerate() {
-            if !u.engine.is_empty() {
+            if u.provider == Provider::Chatgpt {
+                if !u.engine.is_empty() {
+                    e.push(format!("models.{name}.upstreams[{i}]: у апстрима ChatGPT не бывает движка"));
+                }
+                if !u.url.trim().is_empty() && url::Url::parse(u.url.trim()).is_err() {
+                    e.push(format!("models.{name}.upstreams[{i}]: '{}' не URL", u.url));
+                }
+            } else if !u.engine.is_empty() {
                 if !engine_ids.contains(&u.engine) {
                     e.push(format!("models.{name}.upstreams[{i}]: движок '{}' не найден", u.engine));
                 }

@@ -29,6 +29,9 @@ pub const MASK: &str = "••••••••";
 #[derive(Clone, Debug, Serialize)]
 pub struct UpstreamOverview {
     pub id: String,
+    pub provider: crate::config::Provider,
+    /// Аккаунт ChatGPT, на котором идут запросы (`provider: chatgpt`).
+    pub account: Option<String>,
     pub url: String,
     pub target_model: String,
     pub slots: u32,
@@ -86,6 +89,8 @@ pub struct Overview {
     pub tg_relay: Option<RelayOverview>,
     /// SOCKS5-прокси, если включён.
     pub socks: Option<SocksOverview>,
+    /// Аккаунты ChatGPT: лимиты подписки, счётчики, идущий вход.
+    pub chatgpt: crate::chatgpt::Overview,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -118,6 +123,8 @@ pub async fn overview(app: &Arc<App>) -> Overview {
             .iter()
             .map(|u| UpstreamOverview {
                 id: u.id.clone(),
+                provider: u.provider,
+                account: (u.provider == crate::config::Provider::Chatgpt).then(|| app.chatgpt.current_id()).flatten(),
                 url: u.url.clone(),
                 target_model: u.target_model.clone(),
                 slots: u.slots,
@@ -178,6 +185,7 @@ pub async fn overview(app: &Arc<App>) -> Overview {
         last_1h,
         tg_relay,
         socks,
+        chatgpt: app.chatgpt.overview(),
     }
 }
 
@@ -213,6 +221,23 @@ pub async fn prometheus(app: &Arc<App>) -> String {
     let _ = writeln!(out, "tg_relay_bytes_total{{direction=\"down\"}} {}", r.bytes_down);
     out.push_str("# HELP tg_relay_cache_hits_total Files served from the relay cache.\n# TYPE tg_relay_cache_hits_total counter\n");
     let _ = writeln!(out, "tg_relay_cache_hits_total {}", r.cache_hits);
+    let accounts = app.chatgpt.views();
+    if !accounts.is_empty() {
+        out.push_str("# HELP chatgpt_limit_used_percent ChatGPT subscription limit used, by window.\n# TYPE chatgpt_limit_used_percent gauge\n");
+        for a in &accounts {
+            let windows = a.limits.iter().flat_map(|l| [("primary", &l.primary), ("secondary", &l.secondary)]);
+            for (w, v) in windows {
+                if let Some(v) = v {
+                    let _ = writeln!(out, "chatgpt_limit_used_percent{{account=\"{}\",window=\"{w}\"}} {}", esc(&a.id), v.used_percent);
+                }
+            }
+        }
+        out.push_str("# HELP chatgpt_requests_total ChatGPT requests by outcome since start.\n# TYPE chatgpt_requests_total counter\n");
+        for a in &accounts {
+            let _ = writeln!(out, "chatgpt_requests_total{{account=\"{}\",outcome=\"ok\"}} {}", esc(&a.id), a.usage.requests);
+            let _ = writeln!(out, "chatgpt_requests_total{{account=\"{}\",outcome=\"error\"}} {}", esc(&a.id), a.usage.errors);
+        }
+    }
     let sx = app.socks.snapshot();
     out.push_str("# HELP socks_up SOCKS5 proxy is listening.\n# TYPE socks_up gauge\n");
     let _ = writeln!(out, "socks_up {}", sx.listening.is_some() as u8);
@@ -457,6 +482,10 @@ pub async fn upstream_models(app: &App, model: &str, index: usize) -> Result<Vec
     let routing = app.routing();
     let up = routing.models.get(model).and_then(|m| m.upstreams.get(index)).cloned().ok_or_else(|| anyhow!("апстрим не найден — сохраните модель"))?;
     let http = app.upstream_client(&up).map_err(|e| anyhow!(e))?;
+    if up.provider == crate::config::Provider::Chatgpt {
+        let list = crate::chatgpt::list_models(app, &http, &up.base_url()).await.map_err(|e| anyhow!(e))?;
+        return Ok(list.into_iter().map(|m| m.slug).collect());
+    }
     fetch_models(&http, &up.base_url(), &up.api_key).await.map_err(|e| anyhow!(e.message))
 }
 
@@ -501,11 +530,52 @@ pub struct UpstreamProbe {
     pub proxy: String,
     pub model: String,
     pub index: Option<usize>,
+    /// `chatgpt` — модели подписки: адрес по умолчанию, вход вместо ключа.
+    pub provider: crate::config::Provider,
+}
+
+/// Проверка апстрима ChatGPT: есть ли вход и какие модели доступны подписке.
+async fn probe_chatgpt(app: &App, p: &UpstreamProbe) -> Value {
+    let s = app.settings();
+    let url = crate::chatgpt::responses_url(&p.url);
+    if app.chatgpt.is_empty() {
+        return json!({ "ok": false, "url": url, "models": [], "error": "Войдите в аккаунт ChatGPT", "need_login": true });
+    }
+    let route = crate::net::route_for(&url, &crate::config::RouteCfg { interface: p.interface.clone(), proxy: p.proxy.clone() }.inherit(&s.network.upstream));
+    let http = match app.net.client(&route, crate::net::Kind::General) {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "url": url, "models": [], "error": e }),
+    };
+    let base = url.strip_suffix("/responses").unwrap_or(&url).to_string();
+    let started = std::time::Instant::now();
+    let r = crate::chatgpt::list_models(app, &http, &base).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(url = %url, route = %crate::net::describe(&route), ok = r.is_ok(), latency_ms, "chatgpt probe");
+    match r {
+        Ok(list) if list.is_empty() => {
+            json!({ "ok": false, "url": url, "models": [], "latency_ms": latency_ms, "error": "Вход действует, но подписка не отдала ни одной модели" })
+        }
+        Ok(list) => {
+            let ids: Vec<&str> = list.iter().map(|m| m.slug.as_str()).collect();
+            json!({ "ok": true, "url": url, "models": ids, "details": list, "latency_ms": latency_ms, "keyed": true })
+        }
+        Err(e) => {
+            let hint = if e.contains("sign") {
+                "Вход в ChatGPT не действует — войдите заново"
+            } else {
+                "Бэкенд ChatGPT ответил ошибкой"
+            };
+            json!({ "ok": false, "url": url, "models": [], "latency_ms": latency_ms, "error": hint, "detail": e })
+        }
+    }
 }
 
 /// Проверка адреса и ключа до сохранения: полный адрес чата, список моделей апстрима и
 /// вердикт. Ошибки не бросаются — UI показывает их рядом с полем. Ключ в журнал не пишется.
 pub async fn probe_upstream(app: &App, p: UpstreamProbe) -> Value {
+    if p.provider == crate::config::Provider::Chatgpt {
+        return probe_chatgpt(app, &p).await;
+    }
     let s = app.settings();
     let url = match (p.url.trim(), s.engines.iter().find(|e| !p.engine.is_empty() && e.id == p.engine)) {
         ("", Some(e)) => crate::routing::engine_endpoint(e).0,
@@ -545,6 +615,71 @@ pub async fn probe_upstream(app: &App, p: UpstreamProbe) -> Value {
             json!({ "ok": false, "url": url, "models": [], "status": e.status, "latency_ms": latency_ms, "error": hint, "detail": e.message, "need_key": matches!(e.status, 401 | 403) })
         }
     }
+}
+
+// ------------------------------------------------------------------- ChatGPT
+
+/// Аккаунт ChatGPT для панели — без токенов, с лимитами, счётчиками и апстримами,
+/// которые на нём работают; идущий вход. Аккаунт один: вход в другой заменяет прежний.
+pub fn chatgpt_view(app: &App) -> Value {
+    let routing = app.routing();
+    let ov = app.chatgpt.overview();
+    let accounts: Vec<Value> = ov
+        .accounts
+        .iter()
+        .map(|a| {
+            let ups: Vec<&str> = routing.upstreams().filter(|u| u.provider == crate::config::Provider::Chatgpt).map(|u| u.id.as_str()).collect();
+            let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
+            v["upstreams"] = json!(ups);
+            v
+        })
+        .collect();
+    json!({ "accounts": accounts, "login": ov.login, "callback_port": crate::chatgpt::CALLBACK_PORT })
+}
+
+/// Начать вход: `browser` — страница входа OpenAI с возвратом на `localhost:1455`;
+/// `device` — код для ввода на `auth.openai.com/codex/device` с любого устройства.
+pub async fn chatgpt_login(app: &Arc<App>, mode: &str) -> Result<Value> {
+    let view = match mode {
+        "device" => crate::chatgpt::login_device(app).await?,
+        _ => crate::chatgpt::login_browser(app).await?,
+    };
+    Ok(json!(view))
+}
+
+/// Завершить вход адресом из строки браузера (LMQ на другой машине или порт 1455 занят).
+pub async fn chatgpt_paste(app: &Arc<App>, url: &str) -> Result<Value> {
+    Ok(json!(crate::chatgpt::login_paste(app, url).await?))
+}
+
+pub fn chatgpt_cancel(app: &App) {
+    app.chatgpt.cancel_login();
+}
+
+/// Выход: токены аккаунта удаляются. Апстримы с ним перестают работать до нового входа.
+pub fn chatgpt_logout(app: &App, id: &str) -> Result<()> {
+    if !app.chatgpt.remove(id)? {
+        bail!("аккаунт не найден");
+    }
+    app.queue.wake.notify_one();
+    tracing::info!(account = %id.chars().take(8).collect::<String>(), "chatgpt account signed out");
+    Ok(())
+}
+
+/// Обновить токен сейчас (проверка, что вход ещё действует).
+pub async fn chatgpt_refresh(app: &App, id: &str) -> Result<()> {
+    if app.chatgpt.current_id().as_deref() != Some(id) {
+        bail!("аккаунт не найден");
+    }
+    let http = app.net.client(&app.settings().network.upstream, crate::net::Kind::General).map_err(|e| anyhow!(e))?;
+    app.chatgpt.access(&http, &crate::chatgpt::issuer(app), true).await.map_err(|e| anyhow!(e))?;
+    Ok(())
+}
+
+/// Модели, доступные подписке вошедшего аккаунта.
+pub async fn chatgpt_models(app: &App) -> Result<Vec<crate::chatgpt::ModelInfo>> {
+    let http = app.net.client(&app.settings().network.upstream, crate::net::Kind::General).map_err(|e| anyhow!(e))?;
+    crate::chatgpt::list_models(app, &http, &crate::chatgpt::codex_base(app)).await.map_err(|e| anyhow!(e))
 }
 
 // ---------------------------------------------------------------------- сеть

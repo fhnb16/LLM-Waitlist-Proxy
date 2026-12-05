@@ -57,6 +57,16 @@ export struct ModelRow {
     testing: bool,
 }
 
+/// Аккаунт ChatGPT: `limits` — окна лимита подписки, `meta` — счётчики с запуска.
+export struct AccountRow {
+    id: string,
+    title: string,
+    kind: string,
+    state: string,
+    limits: string,
+    meta: string,
+}
+
 export struct RunRow {
     id: string,
     meta: string,

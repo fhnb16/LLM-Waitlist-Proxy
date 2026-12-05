@@ -238,6 +238,19 @@ html.vibrancy body::before { opacity: var(--backdrop-opacity, 0.55); }
 .mpick__note { flex: none; font-size: 12px; color: var(--text-3); }
 .mpick__empty { margin: 0; padding: 12px var(--row-px); font-size: 13px; color: var(--text-3); }
 
+/* ------------------------------------------------------- вход в ChatGPT (acct) */
+.modal__inline { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px var(--row-px) 0; }
+.acct__actions { display: inline-flex; flex: none; gap: 8px; align-items: center; }
+.devcode {
+  margin: 12px var(--row-px) 4px;
+  font-family: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  font-size: 28px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  user-select: all;
+}
+
 /* ------------------------------------------------------------ редактор кода */
 .code {
   display: block;

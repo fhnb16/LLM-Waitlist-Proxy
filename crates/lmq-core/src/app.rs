@@ -92,6 +92,8 @@ pub struct App {
     pub bound: Mutex<BoundAddrs>,
     /// Обновления: последняя проверка и скачанный установщик.
     pub updates: crate::updates::Updates,
+    /// Аккаунты ChatGPT для апстримов `provider: chatgpt`.
+    pub chatgpt: crate::chatgpt::ChatGpt,
     autostart_engines: AtomicBool,
     env: Option<HashMap<String, String>>,
 }
@@ -386,9 +388,11 @@ impl Core {
         }
 
         let settings = eff.settings.clone();
+        let chatgpt = crate::chatgpt::ChatGpt::load(paths.chatgpt_file(), cipher.clone());
         let app = Arc::new(App {
             paths: paths.clone(),
             cipher,
+            chatgpt,
             admin_hash: Mutex::new(admin_hash),
             routing: ArcSwap::from_pointee(Routing::default()),
             settings: ArcSwap::from_pointee(settings.clone()),
@@ -566,9 +570,10 @@ async fn health_checks(app: Arc<App>) {
                         return;
                     }
                     let before = u.health.breaker();
-                    let (ok, ms, err) = match app.upstream_client(&u) {
-                        Ok(http) => crate::upstream::check(&http, &u).await,
-                        Err(e) => (false, 0, Some(format!("route: {e}"))),
+                    let (ok, ms, err) = match (app.upstream_client(&u), u.provider) {
+                        (Ok(http), crate::config::Provider::Chatgpt) => crate::chatgpt::check(&app, &http, &u).await,
+                        (Ok(http), crate::config::Provider::Openai) => crate::upstream::check(&http, &u).await,
+                        (Err(e), _) => (false, 0, Some(format!("route: {e}"))),
                     };
                     u.health.on_check(ok, ms, err.clone());
                     if before != u.health.breaker() {

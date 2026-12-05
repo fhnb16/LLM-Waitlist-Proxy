@@ -4,6 +4,16 @@ import { h, clear, hero, group, list, cell, field, input, combo, numberInput, se
 import { t, tn } from '../i18n.js';
 import { store, on, saveSettings, isLocked } from '../store.js';
 import { netOptions, ifaceOptions, proxyOptions } from './settings.js';
+import { loginDialog, knownAccounts, accountLabel, accountsList, upstreamAccount, reloadAccounts } from '../chatgpt.js';
+
+/** Аккаунт ChatGPT, которым отвечают апстримы подписки (он в LMQ один). */
+function accountCell() {
+  const a = knownAccounts()[0];
+  return cell({ label: t('Аккаунт'), value: a ? accountLabel(a) + (a.plan ? ' · ' + a.plan : '') : t('нет входа') });
+}
+
+/** Условия Sign in with ChatGPT: подписка — только для запросов её владельца. */
+const personalOnly = () => callout(t('Только для своих запросов: условия OpenAI не разрешают отвечать подпиской другим людям. Для бота, которым пользуются другие, нужен ключ API'), 'warn');
 
 /** Адреса популярных OpenAI-совместимых серверов для списка «Адрес». Хвост
  *  `/chat/completions` LMQ допишет сам. */
@@ -62,7 +72,8 @@ export async function render(ctx) {
   const locked = isLocked('models');
   ctx.actions(locked ? null : navBtn(t('Добавить'), () => addModel(ctx), 'plus'));
   const box = h('div');
-  root.append(hero(t('Модели'), t('Таблица маршрутизации: модель → апстримы со слотами.')), box);
+  const accts = h('div');
+  root.append(hero(t('Модели'), t('Таблица маршрутизации: модель → апстримы со слотами.')), box, accts);
   if (locked) root.prepend(h('div.banner.banner--warn', h('span.banner__title', t('Модели заданы в MODELS_CONFIG')), t('Таблица читается из внешнего файла; правки в панели не действуют.')));
   let sparks = {};
   try {
@@ -100,8 +111,17 @@ export async function render(ctx) {
     })));
     box.append(h('p.footnote', t('Бот получает этот список через GET /v1/models. Алиасы видны боту как отдельные модели.')));
   };
+  /** Подписка ChatGPT: лимиты и счётчики аккаунта. Без входа группы нет — вход из «Добавить». */
+  const paintAccounts = () => {
+    const list = knownAccounts();
+    clear(accts);
+    const changed = () => reloadAccounts().then(paintAccounts).catch(() => {});
+    if (list.length) accts.append(group(t('Подписка ChatGPT'), accountsList(list, changed), t('Только для своих запросов. Лимиты приходят в заголовках ответов, счётчики — с запуска LMQ')));
+  };
   paint();
+  paintAccounts();
   ctx.onDestroy(on('tick', paint));
+  ctx.onDestroy(on('tick', paintAccounts));
   ctx.onDestroy(on('settings', paint));
   if (ctx.params.get('new')) addModel(ctx);
 }
@@ -132,6 +152,9 @@ function addModel(ctx) {
   });
   const route = () => ({ interface: iface.input.value.trim(), proxy: proxy.input.value.trim() });
   const engine = select(engines.map((e) => ({ value: e.id, label: e.name || e.id })), engines[0] ? engines[0].id : '');
+  let accountRow = accountCell();
+  const loginRow = cell({ label: t('Войти через ChatGPT'), kind: 'tint', onClick: () => loginDialog(() => reloadAccounts().catch(() => {}).then(() => { paintSource(); run(); })) });
+  const chatgptNote = personalOnly();
   const status = h('div.probe', { role: 'status', 'aria-live': 'polite' });
   const name = input('', { placeholder: 'qwen3-27b' });
   const slots = numberInput(1, { min: 1, max: 256, presets: [1, 2, 4, 8, 16], label: t('Слоты'), onChange: (v) => { slotsValue = v; } });
@@ -149,30 +172,46 @@ function addModel(ctx) {
   const engineRow = field(t('Движок'), engine, { hint: t('Адрес и слоты возьмутся из движка') });
   const slotsRow = field(t('Слоты'), slots, { hint: t('Одновременных запросов (--parallel у llama.cpp)') });
 
-  const sourceSwitch = engines.length
-    ? h('div.mpick__source', segmented([{ value: 'url', label: t('По адресу') }, { value: 'engine', label: t('Локальный движок') }], source, (v) => {
-        source = v;
-        paintSource();
-        run();
-      }))
-    : null;
+  const sources = [{ value: 'url', label: t('По адресу') }];
+  if (engines.length) sources.push({ value: 'engine', label: t('Локальный движок') });
+  sources.push({ value: 'chatgpt', label: t('Подписка ChatGPT') });
+  const sourceSwitch = h('div.mpick__source', segmented(sources, source, (v) => {
+    source = v;
+    paintSource();
+    run();
+  }));
 
   function paintSource() {
-    urlRow.hidden = keyRow.hidden = ifaceRow.hidden = proxyRow.hidden = source !== 'url';
+    const chatgpt = source === 'chatgpt';
+    const signedIn = knownAccounts().length > 0;
+    urlRow.hidden = keyRow.hidden = source !== 'url';
+    ifaceRow.hidden = proxyRow.hidden = source === 'engine';
     engineRow.hidden = source !== 'engine';
-    slotsRow.querySelector('.field__hint').textContent = source === 'engine' ? t('1 — взять --parallel из движка') : t('Одновременных запросов (--parallel у llama.cpp)');
+    const fresh = accountCell();
+    accountRow.replaceWith(fresh);
+    accountRow = fresh;
+    accountRow.hidden = !chatgpt || !signedIn;
+    loginRow.hidden = !chatgpt || signedIn;
+    chatgptNote.hidden = !chatgpt;
+    slotsRow.querySelector('.field__hint').textContent = source === 'engine'
+      ? t('1 — взять --parallel из движка')
+      : chatgpt ? t('Одновременных запросов к подписке') : t('Одновременных запросов (--parallel у llama.cpp)');
   }
 
   /** Проверка: последний ответ побеждает, устаревшие отбрасываются. */
   async function run() {
     const my = ++seq;
     result = null;
-    if (source === 'url' && !url.input.value.trim()) {
+    if ((source === 'url' && !url.input.value.trim()) || (source === 'chatgpt' && !knownAccounts().length)) {
       probeLine(status, null);
       setFound([]);
       return;
     }
-    const body = source === 'engine' ? { engine: engine.value } : { url: url.input.value, api_key: key.value, ...route() };
+    const body = source === 'engine'
+      ? { engine: engine.value }
+      : source === 'chatgpt'
+        ? { provider: 'chatgpt', ...route() }
+        : { url: url.input.value, api_key: key.value, ...route() };
     probeLine(status, 'busy');
     let r;
     try {
@@ -242,12 +281,13 @@ function addModel(ctx) {
 
   const upstream = (target) => ({
     name: '',
-    url: source === 'engine' ? '' : (result && result.url) || chatUrl(url.input.value),
+    provider: source === 'chatgpt' ? 'chatgpt' : 'openai',
+    url: source === 'url' ? (result && result.url) || chatUrl(url.input.value) : '',
     model: target,
-    api_key: source === 'engine' ? '' : key.value.trim(),
+    api_key: source === 'url' ? key.value.trim() : '',
     slots: slotsValue || 1,
     engine: source === 'engine' ? engine.value : '',
-    stream: false, timeout: 0, ...(source === 'url' ? route() : { interface: '', proxy: '' }), drop_params: [],
+    stream: false, timeout: 0, ...(source !== 'engine' ? route() : { interface: '', proxy: '' }), drop_params: [],
   });
 
   async function create() {
@@ -255,6 +295,7 @@ function addModel(ctx) {
     const plan = chosen.length > 1 ? chosen.map((id) => [id, id]) : [[name.value.trim(), chosen[0] || '']];
     if (!plan[0][0]) throw new Error(t('Введите имя модели'));
     if (source === 'url' && !url.input.value.trim()) throw new Error(t('Укажите адрес'));
+    if (source === 'chatgpt' && !chosen.length) throw new Error(t('Отметьте модель подписки'));
     const file = clone(store.settings.file);
     const taken = plan.map(([n]) => n).filter((n) => file.models[n]);
     if (taken.length) throw new Error(t('Модель {n} уже есть', { n: taken.join(', ') }));
@@ -279,7 +320,8 @@ function addModel(ctx) {
     wide: true,
     body: h('div.mform',
       sourceSwitch,
-      h('div.list', urlRow, keyRow, ifaceRow, proxyRow, engineRow),
+      h('div.list', urlRow, keyRow, accountRow, loginRow, ifaceRow, proxyRow, engineRow),
+      chatgptNote,
       status,
       pickBox,
       h('div.list.mform__lmq', nameRow, slotsRow),
@@ -338,7 +380,7 @@ async function renderModel(ctx, name) {
       toast(t('Исправьте JSON в параметрах'), 'error');
       return;
     }
-    for (const u of m.upstreams) if (u.url) u.url = chatUrl(u.url);
+    for (const u of m.upstreams) if (u.url && u.provider !== 'chatgpt') u.url = chatUrl(u.url);
     try {
       await saveSettings(draft);
       dirty = false;
@@ -408,7 +450,7 @@ async function renderModel(ctx, name) {
       probeLine(hint, 'busy');
       let r;
       try {
-        r = await probe({ url: u.url, api_key: u.api_key, engine: u.engine, interface: u.interface, proxy: u.proxy, model: name, index: i });
+        r = await probe({ url: u.url, api_key: u.api_key, engine: u.engine, interface: u.interface, proxy: u.proxy, model: name, index: i, provider: u.provider || 'openai' });
       } catch (e) {
         r = { ok: false, url: '', models: [], error: e.message };
       }
@@ -424,6 +466,7 @@ async function renderModel(ctx, name) {
 
   function paintUpstreams() {
     clear(ups);
+    if (m.upstreams.some((u) => u.provider === 'chatgpt')) ups.append(personalOnly());
     const engines = [{ value: '', label: t('нет') }, ...(draft.engines || []).map((e) => ({ value: e.id, label: e.name || e.id }))];
     m.upstreams.forEach((u, i) => {
       const f = (label, key, attrs = {}, hint) => {
@@ -443,11 +486,39 @@ async function renderModel(ctx, name) {
       const target = upstreamModelField(u, i);
       /** Поле, после правки которого список моделей апстрима перечитывается. */
       const watched = (row) => {
-        for (const el of row.querySelectorAll('input')) for (const ev of ['input', 'change']) el.addEventListener(ev, target.reload);
+        for (const el of row.querySelectorAll('input, select')) for (const ev of ['input', 'change']) el.addEventListener(ev, target.reload);
         return row;
       };
-      ups.append(group(t('Апстрим {n}', { n: i + 1 }) + (u.name ? ' · ' + u.name : ''), list(
+      const prov = select([{ value: 'openai', label: t('OpenAI-совместимый сервер') }, { value: 'chatgpt', label: t('Подписка ChatGPT') }], u.provider || 'openai');
+      prov.addEventListener('change', () => {
+        u.provider = prov.value;
+        if (u.provider === 'chatgpt') u.engine = '';
+        touch();
+        paintUpstreams();
+      });
+      const title = t('Апстрим {n}', { n: i + 1 }) + (u.name ? ' · ' + u.name : '');
+      const removeRow = m.upstreams.length > 1 ? cell({ label: t('Удалить апстрим'), kind: 'danger', onClick: () => { m.upstreams.splice(i, 1); touch(); paintUpstreams(); } }) : null;
+      if (u.provider === 'chatgpt') {
+        const signedIn = knownAccounts().length > 0;
+        ups.append(group(title, list(
+          f(t('Подпись'), 'name', { placeholder: `${name}#${i}` }),
+          field(t('Источник'), prov),
+          signedIn
+            ? accountCell()
+            : cell({ label: t('Войти через ChatGPT'), kind: 'tint', onClick: () => loginDialog(() => reloadAccounts().catch(() => {}).then(paintUpstreams)) }),
+          target.row,
+          nf(t('Слоты'), 'slots', { min: 1, max: 64, presets: [1, 2, 4, 8] }, t('Одновременных запросов к подписке')),
+          nf(t('Таймаут, с'), 'timeout', { min: 0, presets: [0, 60, 120, 300, 600], unit: 's', zero: 'UPSTREAM_TIMEOUT' }, null),
+          watched(cf(t('Интерфейс'), 'interface', [], { placeholder: t('как в «Сеть и маршруты»') }, t('Ethernet, happ-tun, IP или system'), (n) => ifaceOptions(n, true))),
+          watched(cf(t('Прокси'), 'proxy', [], { placeholder: t('как в «Сеть и маршруты»') }, t('socks5://127.0.0.1:10808, http://… или none'), (n) => proxyOptions(n, true))),
+          dropField(u),
+          removeRow,
+        ), t('Подписка не принимает temperature, max_tokens и другие параметры выборки — LMQ их не отправляет. reasoning_effort и картинки работают.')));
+        return;
+      }
+      ups.append(group(title, list(
         f(t('Подпись'), 'name', { placeholder: `${name}#${i}` }),
+        field(t('Источник'), prov),
         field(t('Движок'), eng, { hint: u.engine ? t('Адрес и слоты берутся из движка, поля ниже можно оставить пустыми') : null }),
         watched(cf(t('Адрес'), 'url', ENDPOINTS, { placeholder: u.engine ? t('из движка') : 'https://api.groq.com/openai/v1', inputmode: 'url' }, t('Можно вставить …/v1 — LMQ допишет /chat/completions'))),
         watched(f(t('Ключ'), 'api_key', { type: 'password', placeholder: t('не нужен'), autocomplete: 'new-password' }, u.api_key === mask ? t('Сохранён. Введите новый, чтобы заменить') : null)),
@@ -458,10 +529,10 @@ async function renderModel(ctx, name) {
         watched(cf(t('Интерфейс'), 'interface', [], { placeholder: t('как в «Сеть и маршруты»') }, t('Ethernet, happ-tun, IP или system'), (n) => ifaceOptions(n, true))),
         watched(cf(t('Прокси'), 'proxy', [], { placeholder: t('как в «Сеть и маршруты»') }, t('socks5://127.0.0.1:10808, http://… или none'), (n) => proxyOptions(n, true))),
         dropField(u),
-        m.upstreams.length > 1 ? cell({ label: t('Удалить апстрим'), kind: 'danger', onClick: () => { m.upstreams.splice(i, 1); touch(); paintUpstreams(); } }) : null,
+        removeRow,
       )));
     });
-    ups.append(group(null, list(cell({ label: t('Добавить апстрим'), kind: 'tint', onClick: () => { m.upstreams.push({ name: '', url: '', model: '', api_key: '', slots: 1, engine: '', stream: false, timeout: 0, interface: '', proxy: '', drop_params: [] }); touch(); paintUpstreams(); } })),
+    ups.append(group(null, list(cell({ label: t('Добавить апстрим'), kind: 'tint', onClick: () => { m.upstreams.push({ name: '', provider: 'openai', url: '', model: '', api_key: '', slots: 1, engine: '', stream: false, timeout: 0, interface: '', proxy: '', drop_params: [] }); touch(); paintUpstreams(); } })),
       t('При ошибке соединения или 5xx задание переходит к следующему апстриму; 4xx — ошибка задания.')));
   }
 
@@ -483,6 +554,7 @@ async function renderModel(ctx, name) {
             } catch (e) { errorToast(e); }
           } }) : null);
         const sub = [
+          u.provider === 'chatgpt' ? t('ChatGPT: {a}', { a: upstreamAccount() }) : null,
           `${u.busy}/${u.slots} ${t('слотов')}`,
           u.health.check_latency_ms != null ? t('проверка {v}', { v: fmt.ms(u.health.check_latency_ms) }) : null,
           u.engine ? t('движок {e}: {s}', { e: u.engine, s: u.engine_status || '—' }) : null,

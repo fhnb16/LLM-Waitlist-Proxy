@@ -34,6 +34,9 @@ pub fn upstream_usable(app: &App, up: &UpstreamRt) -> bool {
     {
         return false;
     }
+    if up.provider == crate::config::Provider::Chatgpt && !app.chatgpt.usable() {
+        return false;
+    }
     up.health.available(&cfg.breaker)
 }
 
@@ -170,9 +173,12 @@ pub async fn execute(
             app.queue.set_running_upstream(job_id, &up.id);
             let timeout = up.timeout.unwrap_or(Duration::from_secs(cfg.queue.upstream_timeout.max(1)));
             let trace = upstream::Trace { job_id, requests: cfg.logging.requests, content: cfg.logging.content };
-            let res = match app.upstream_client(&up) {
-                Ok(http) => upstream::call(&http, &up, payload, &model.cfg, timeout, cancel, deltas, trace).await,
-                Err(e) => Err(UpErr::Connect(format!("route: {e}"))),
+            let res = match (app.upstream_client(&up), up.provider) {
+                (Ok(http), crate::config::Provider::Chatgpt) => {
+                    crate::chatgpt::call(app, &http, &up, payload, &model.cfg, timeout, cancel, deltas, trace).await
+                }
+                (Ok(http), crate::config::Provider::Openai) => upstream::call(&http, &up, payload, &model.cfg, timeout, cancel, deltas, trace).await,
+                (Err(e), _) => Err(UpErr::Connect(format!("route: {e}"))),
             };
             drop(permit);
             match res {
