@@ -56,6 +56,7 @@ struct State {
     toast_timer: Timer,
     overview: Option<Overview>,
     series: Option<Series>,
+    jobs_generation: u64,
     logs: Rc<VecModel<LogLine>>,
     engine_log: Rc<VecModel<LogLine>>,
     engine_ids: Vec<String>,
@@ -257,6 +258,7 @@ fn paint_overview(s: &mut State, ui: &AppWindow, engines: &[lmq_core::engines::E
     g.set_gpus(model(view::gpus(o)));
     let dead = o.counts.get("dead").copied().unwrap_or(0);
     g.set_dead_count(dead as i32);
+    g.set_failed_count(o.counts.get("failed").copied().unwrap_or(0) as i32);
     ui.set_queued(o.queued as i32);
     ui.set_dead(dead as i32);
     g.set_api_url(s.d.api_url().into());
@@ -265,7 +267,9 @@ fn paint_overview(s: &mut State, ui: &AppWindow, engines: &[lmq_core::engines::E
     }
 }
 
-fn reload_jobs(d: &Arc<Desktop>, ui: &AppWindow) {
+fn reload_jobs(s: &mut State, ui: &AppWindow) {
+    s.jobs_generation = s.jobs_generation.wrapping_add(1);
+    let generation = s.jobs_generation;
     let g = ui.global::<UiData>();
     let filter = JobFilter {
         state: Some(view::JOB_FILTERS.get(g.get_job_filter() as usize).copied().unwrap_or("").to_string()).filter(|s| !s.is_empty()),
@@ -274,10 +278,13 @@ fn reload_jobs(d: &Arc<Desktop>, ui: &AppWindow) {
         limit: 200,
         offset: 0,
     };
-    let app = d.app.clone();
-    d.rt.spawn(async move {
+    let app = s.d.app.clone();
+    s.d.rt.spawn(async move {
         let r = app.store.list_jobs(&filter).await;
-        on_ui(move |_, ui| {
+        on_ui(move |s, ui| {
+            if generation != s.jobs_generation {
+                return;
+            }
             let g = ui.global::<UiData>();
             match r {
                 Ok((rows, total)) => {
@@ -354,7 +361,7 @@ fn drain_inbox(s: &mut State, ui: &AppWindow, inbox: &Mutex<Inbox>) {
         push_capped(&s.engine_log, batch.engine.iter().filter(|(e, _)| *e == id).map(|(_, l)| view::engine_line(l)));
     }
     if batch.jobs_changed && g.get_page() == PAGE_QUEUE {
-        reload_jobs(&s.d, ui);
+        reload_jobs(s, ui);
     }
 }
 
@@ -567,6 +574,7 @@ pub fn run(d: Arc<Desktop>) -> anyhow::Result<()> {
             toast_timer: Timer::default(),
             overview: None,
             series: None,
+            jobs_generation: 0,
             logs,
             engine_log,
             engine_ids: Vec::new(),
@@ -727,7 +735,7 @@ fn wire_actions(ui: &AppWindow, d: &Arc<Desktop>) {
             let g = ui.global::<UiData>();
             g.set_page(page);
             match page {
-                PAGE_QUEUE => reload_jobs(&s.d, ui),
+                PAGE_QUEUE => reload_jobs(s, ui),
                 PAGE_ENGINES => reload_engine_log(s, ui),
                 PAGE_CLIENTS => ui.global::<UiData>().set_clients(model(view::clients(&admin::clients(&s.d.app)))),
                 PAGE_LOGS => reload_logs(s, ui),
@@ -762,7 +770,20 @@ fn wire_actions(ui: &AppWindow, d: &Arc<Desktop>) {
     });
 
     // Очередь.
-    a.on_jobs_reload(|| on_ui_now(|s, ui| reload_jobs(&s.d, ui)));
+    a.on_jobs_reload(|| on_ui_now(reload_jobs));
+    a.on_open_jobs(|filter| {
+        on_ui_now(|s, ui| {
+            if let Some(index) = view::JOB_FILTERS.iter().position(|&value| value == filter.as_str()) {
+                let g = ui.global::<UiData>();
+                g.set_job_filter(index as i32);
+                g.set_job_query("".into());
+                g.set_jobs(Default::default());
+                g.set_jobs_total("".into());
+                g.set_page(PAGE_QUEUE);
+                reload_jobs(s, ui);
+            }
+        });
+    });
     a.on_cancel_job(|id| {
         on_ui_now(|s, ui| {
             let d = s.d.clone();
@@ -772,7 +793,7 @@ fn wire_actions(ui: &AppWindow, d: &Arc<Desktop>) {
                 d.rt.spawn(async move {
                     let r = lmq_core::submit::cancel(&app, &id).await.map(|_| ());
                     toast_result(r, t("Задание отменено"));
-                    on_ui(|s, ui| reload_jobs(&s.d, ui));
+                    on_ui(reload_jobs);
                 });
             });
         });
@@ -784,7 +805,7 @@ fn wire_actions(ui: &AppWindow, d: &Arc<Desktop>) {
             s.d.rt.spawn(async move {
                 let r = admin::redeliver(&app, &id).await.map(|_| ());
                 toast_result(r, t("Доставка повторится"));
-                on_ui(|s, ui| reload_jobs(&s.d, ui));
+                on_ui(reload_jobs);
             });
         });
     });
@@ -804,7 +825,7 @@ fn wire_actions(ui: &AppWindow, d: &Arc<Desktop>) {
                         let r = admin::redeliver_all(&app).await;
                         let ok = r.as_ref().map(|n| *n).unwrap_or(0);
                         toast_result(r.map(|_| ()), tf("Доставка повторится: {n}", &[("n", &ok)]));
-                        on_ui(|s, ui| reload_jobs(&s.d, ui));
+                        on_ui(reload_jobs);
                     });
                 },
             );
@@ -1109,7 +1130,7 @@ fn wire_actions(ui: &AppWindow, d: &Arc<Desktop>) {
             let engines = s.d.app.engines.list();
             paint_overview(s, ui, &engines);
             if ui.global::<UiData>().get_page() == PAGE_QUEUE {
-                reload_jobs(&s.d, ui);
+                reload_jobs(s, ui);
             }
         });
     });

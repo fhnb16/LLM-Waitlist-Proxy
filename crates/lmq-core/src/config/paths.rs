@@ -7,6 +7,7 @@
 //! | Linux, служба | `LMQ_HOME` или `--config`/`--data` (`/etc/lmq`, `/var/lib/lmq`) | |
 //! | Портативный режим | `<папка exe>\data` (если рядом с exe лежит файл `portable`) | там же |
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -104,15 +105,28 @@ pub fn write_atomic(path: &Path, data: &[u8], keep_backup: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
+    let tmp = path.with_extension(format!("{}.tmp", crate::util::random_hex(8)));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    restrict_permissions(&tmp)?;
-    if keep_backup && path.exists() {
-        let _ = std::fs::copy(path, path.with_extension("yaml.bak"));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
-    Ok(())
+    let mut file = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let result = (|| {
+        file.write_all(data).with_context(|| format!("write {}", tmp.display()))?;
+        file.sync_all().with_context(|| format!("sync {}", tmp.display()))?;
+        drop(file);
+        if keep_backup && path.exists() {
+            let _ = std::fs::copy(path, path.with_extension("yaml.bak"));
+        }
+        std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Права 0600 на файлы с секретами (Unix).

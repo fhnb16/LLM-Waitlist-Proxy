@@ -167,6 +167,18 @@ export component OverviewPage inherits Rectangle {
                 title: b.title;
                 text: b.text;
             }
+            if UiData.failed-count > 0 || UiData.dead-count > 0: HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                if UiData.failed-count > 0: Button {
+                    text: @tr("Ошибки ({})", UiData.failed-count);
+                    clicked => { UiActions.open-jobs("failed"); }
+                }
+                if UiData.dead-count > 0: Button {
+                    text: @tr("Не доставлено ({})", UiData.dead-count);
+                    clicked => { UiActions.open-jobs("dead"); }
+                }
+            }
             for r in Math.ceil(6 / kpi-cols): HorizontalLayout {
                 spacing: 12px;
                 for c in kpi-cols: KpiTile {

@@ -61,22 +61,27 @@ export function events(onEvent, onState) {
   let es = null;
   let closed = false;
   let retry = 1000;
+  let retryTimer;
   const names = ['tick', 'job', 'log', 'engine', 'engine_log', 'upstream', 'debug_callback', 'config', 'lagged'];
   const open = () => {
     if (closed) return;
-    es = new EventSource(url, { withCredentials: !token });
-    es.onopen = () => {
+    const source = es = new EventSource(url, { withCredentials: !token });
+    source.onopen = () => {
+      if (es !== source) return;
       retry = 1000;
       onState && onState(true);
     };
-    es.onerror = () => {
-      onState && onState(false);
-      es.close();
-      setTimeout(open, retry);
+    source.onerror = () => {
+      if (es !== source) return;
+      source.close();
+      es = null;
+      retryTimer = setTimeout(open, retry);
       retry = Math.min(retry * 2, 15000);
+      onState && onState(false);
     };
     for (const n of names) {
-      es.addEventListener(n, (ev) => {
+      source.addEventListener(n, (ev) => {
+        if (es !== source) return;
         let data = null;
         try {
           data = JSON.parse(ev.data);
@@ -90,7 +95,9 @@ export function events(onEvent, onState) {
   open();
   return () => {
     closed = true;
+    clearTimeout(retryTimer);
     if (es) es.close();
+    es = null;
   };
 }
 

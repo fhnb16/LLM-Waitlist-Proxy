@@ -13,6 +13,20 @@ html.vibrancy body { background: transparent !important; }
 html.vibrancy body::before { opacity: var(--backdrop-opacity, 0.55); }
 
 /* -------------------------------------------------------------- навигация */
+.nav-bar__heading { display: grid; min-width: 0; }
+.nav-bar__connection { text-align: var(--nav-align); color: var(--text-2); font-size: 12px; line-height: 16px; }
+.nav-bar__connection-state { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; vertical-align: top; }
+.nav-bar__connection-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (min-width: 1024px) {
+  .nav-bar__heading:has(.nav-bar__connection:not(:empty)) {
+    display: flex;
+    align-items: center;
+    justify-content: var(--nav-align);
+    gap: 8px;
+  }
+  .nav-bar__connection { min-width: 0; }
+}
+
 /* На телефоне — пять разделов и «Ещё», с компьютера — все разделы сбоку. */
 .app__tab--extra { display: none !important; }
 @media (min-width: 1024px) {
@@ -390,6 +404,9 @@ html.vibrancy body::before { opacity: var(--backdrop-opacity, 0.55); }
 .dot--run { background: var(--tint); }
 
 /* Строка задания в списке очереди. */
+.toolbar__select { appearance: auto; max-width: 240px; }
+.toolbar__select:focus-visible { outline: 2px solid var(--tint); outline-offset: 2px; }
+.banner__links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .jobline { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
 .jobline__top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .jobline__id { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

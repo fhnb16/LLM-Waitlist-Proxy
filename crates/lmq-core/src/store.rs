@@ -296,19 +296,15 @@ impl Store {
 
     /// Задание начато. Возвращает строку (с payload) или `None`, если задание уже не в очереди.
     pub async fn mark_running(&self, job_id: &str, now: i64) -> Result<Option<JobRow>> {
-        let r = sqlx::query(
+        Ok(sqlx::query_as::<_, JobRow>(&format!(
             "UPDATE jobs SET state = 'running', started_at = ?, attempts = attempts + 1, \
-             queued_ms = ? - created_at WHERE job_id = ? AND state = 'queued'",
-        )
+             queued_ms = ? - created_at WHERE job_id = ? AND state = 'queued' RETURNING {JOB_COLUMNS}"
+        ))
         .bind(now)
         .bind(now)
         .bind(job_id)
-        .execute(&self.pool)
-        .await?;
-        if r.rows_affected() == 0 {
-            return Ok(None);
-        }
-        self.get_job(job_id).await
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     #[allow(clippy::too_many_arguments)]

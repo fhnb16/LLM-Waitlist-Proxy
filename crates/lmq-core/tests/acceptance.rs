@@ -125,6 +125,51 @@ async fn t03b_sync_timeout() {
     assert_eq!((rows[0].state.as_str(), rows[0].error_code.as_deref()), ("failed", Some("upstream_timeout")));
 }
 
+#[tokio::test]
+async fn sync_queue_shares_limit_and_releases_abandoned_request() {
+    let up = upstream("OK", 2000).await;
+    let env = start(&model(&url(&up), 1), &[("MAX_QUEUE", "1")], bot_ok().await).await;
+    let app = &env.core.app;
+    app.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    let sync = json!({"model": "m", "messages": [{"role": "user", "content": "ping"}]});
+    let router = env.router.clone();
+    let request = sync.clone();
+    let pending = tokio::spawn(async move { call(&router, "POST", "/v1/chat/completions", Some(KEY), Some(request)).await });
+    assert!(wait_for(Duration::from_secs(3), || async { app.queue.total_queued() == 1 }).await);
+
+    let (status, headers, _) = post_job(&env, sync).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get("retry-after").is_some());
+    assert_eq!(post_job(&env, job("overflow", -1, "x")).await.0, StatusCode::TOO_MANY_REQUESTS);
+
+    app.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    app.queue.wake.notify_one();
+    assert!(wait_for(Duration::from_secs(3), || async { app.queue.total_running() == 1 }).await);
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert!(wait_for(Duration::from_secs(1), || async { app.queue.total_running() == 0 }).await);
+    assert_eq!(app.queue.total_queued(), 0);
+}
+
+#[tokio::test]
+async fn job_survives_temporary_failure_when_marking_running() {
+    let up = upstream("OK", 0).await;
+    let env = start(&model(&url(&up), 1), &[], bot_ok().await).await;
+    let app = &env.core.app;
+    sqlx::query("CREATE TRIGGER reject_running BEFORE UPDATE OF state ON jobs WHEN NEW.state = 'running' BEGIN SELECT RAISE(FAIL, 'временный сбой'); END")
+        .execute(&app.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(post_job(&env, job("retry-start", -1, "x")).await.0, StatusCode::ACCEPTED);
+    assert!(wait_for(Duration::from_secs(3), || async { app.queue.total_running() == 1 }).await);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(job_row(&env, "retry-start").await.state, "queued");
+    sqlx::query("DROP TRIGGER reject_running").execute(&app.store.pool).await.unwrap();
+
+    assert_eq!(wait_callback(&env.bot, "retry-start", 10).await["text"], "OK");
+    assert_eq!(job_row(&env, "retry-start").await.attempts, 1);
+}
+
 /// 4. Результат приходит на callback.url с X-Callback-Token; в теле job_id, chat_id,
 /// reply_to, thread_id, text, model.
 #[tokio::test]

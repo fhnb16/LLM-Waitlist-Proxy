@@ -10,8 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::App;
 use crate::queue::{QItem, SyncCtx, TIER_GROUP, TIER_PRIVATE};
-use crate::routing::{ModelRt, UpstreamRt};
+use crate::routing::{Admission, MAX_FALLBACK_HOPS, ModelRt, UpstreamRt};
 use crate::store::SyncRecord;
+use crate::submit::model_available;
 use crate::upstream::{self, UpErr, UpOk};
 use crate::util::{now_ms, strip_think};
 
@@ -40,15 +41,28 @@ pub fn upstream_usable(app: &App, up: &UpstreamRt) -> bool {
     up.health.available(&cfg.breaker)
 }
 
-fn pick_upstream(app: &App, m: &ModelRt, exclude: &HashSet<String>) -> Option<(Arc<UpstreamRt>, OwnedSemaphorePermit)> {
+struct Slot {
+    upstream: Arc<UpstreamRt>,
+    _permit: OwnedSemaphorePermit,
+    admission: Admission,
+}
+
+fn admit_slot(app: &App, upstream: Arc<UpstreamRt>, permit: OwnedSemaphorePermit) -> Option<Slot> {
+    if !upstream_usable(app, &upstream) {
+        return None;
+    }
+    let admission = upstream.health.admit(&app.settings().breaker)?;
+    Some(Slot { upstream, _permit: permit, admission })
+}
+
+fn pick_upstream(app: &App, m: &ModelRt, exclude: &HashSet<String>) -> Option<Slot> {
     let mut cands: Vec<&Arc<UpstreamRt>> = m.upstreams.iter().filter(|u| !exclude.contains(&u.id) && u.sem.available_permits() > 0).collect();
     cands.sort_by_key(|u| std::cmp::Reverse(u.sem.available_permits()));
     for u in cands {
-        if !upstream_usable(app, u) {
-            continue;
-        }
-        if let Ok(p) = u.sem.clone().try_acquire_owned() {
-            return Some((u.clone(), p));
+        if let Ok(p) = u.sem.clone().try_acquire_owned()
+            && let Some(slot) = admit_slot(app, u.clone(), p)
+        {
+            return Some(slot);
         }
     }
     None
@@ -70,14 +84,13 @@ async fn dispatch_round(app: &Arc<App>) {
         }
         let cap = sched.slot_cap(&model);
         loop {
-            let Some((up, permit)) = pick_upstream(app, &m, &HashSet::new()) else { break };
-            let Some((item, cancel)) = app.queue.take_next(&model, cap, &up.id) else {
-                drop(permit);
+            let Some(slot) = pick_upstream(app, &m, &HashSet::new()) else { break };
+            let Some((item, cancel)) = app.queue.take_next(&model, cap, &slot.upstream.id) else {
                 break;
             };
             let app = app.clone();
             let m = m.clone();
-            tokio::spawn(async move { run_item(app, m, up, permit, item, cancel).await });
+            tokio::spawn(async move { run_item(app, m, slot, item, cancel).await });
         }
     }
 }
@@ -113,11 +126,11 @@ impl Drop for FinishGuard<'_> {
     }
 }
 
-async fn run_item(app: Arc<App>, model: Arc<ModelRt>, up: Arc<UpstreamRt>, permit: OwnedSemaphorePermit, mut item: QItem, cancel: CancellationToken) {
+async fn run_item(app: Arc<App>, model: Arc<ModelRt>, slot: Slot, mut item: QItem, cancel: CancellationToken) {
     let _guard = FinishGuard { app: &app, job_id: item.job_id.clone() };
     match item.sync.take() {
-        Some(ctx) => run_sync(&app, &model, up, permit, item, ctx, cancel).await,
-        None => run_async(&app, &model, up, permit, item, cancel).await,
+        Some(ctx) => run_sync(&app, &model, slot, item, ctx, cancel).await,
+        None => run_async(&app, &model, slot, item, cancel).await,
     }
 }
 
@@ -127,14 +140,14 @@ pub enum ExecErr {
 }
 
 /// Ждёт слот другого апстрима модели (не из `tried`).
-async fn acquire_other(app: &App, model: &ModelRt, tried: &HashSet<String>, cancel: &CancellationToken) -> Option<(Arc<UpstreamRt>, OwnedSemaphorePermit)> {
+async fn acquire_other(app: &App, model: &ModelRt, tried: &HashSet<String>, cancel: &CancellationToken) -> Option<Slot> {
     if let Some(h) = pick_upstream(app, model, tried) {
         return Some(h);
     }
     let cand = model.upstreams.iter().find(|u| !tried.contains(&u.id) && upstream_usable(app, u))?.clone();
     tokio::select! {
         r = tokio::time::timeout(Duration::from_secs(30), cand.sem.clone().acquire_owned()) => match r {
-            Ok(Ok(p)) => Some((cand, p)),
+            Ok(Ok(p)) => admit_slot(app, cand, p).or_else(|| pick_upstream(app, model, tried)),
             _ => None,
         },
         _ = cancel.cancelled() => None,
@@ -143,11 +156,11 @@ async fn acquire_other(app: &App, model: &ModelRt, tried: &HashSet<String>, canc
 
 /// Запрос к модели с перебором апстримов (ошибка соединения или 5xx → следующий) и
 /// повтором всего круга до `UPSTREAM_RETRIES` раз.
-pub async fn execute(
+async fn execute(
     app: &App,
     job_id: &str,
     model: &ModelRt,
-    first: (Arc<UpstreamRt>, OwnedSemaphorePermit),
+    first: Slot,
     payload: &Map<String, Value>,
     cancel: &CancellationToken,
     deltas: Option<&upstream::DeltaTx>,
@@ -159,10 +172,11 @@ pub async fn execute(
     for attempt in 0..=retries {
         let mut tried: HashSet<String> = HashSet::new();
         loop {
-            let (up, permit) = match held.take() {
+            let Slot { upstream: up, _permit, admission } = match held.take() {
                 Some(h) => h,
                 None => match acquire_other(app, model, &tried, cancel).await {
                     Some(h) => h,
+                    None if cancel.is_cancelled() => return Err(ExecErr::Cancelled),
                     None => break,
                 },
             };
@@ -180,26 +194,25 @@ pub async fn execute(
                 (Ok(http), crate::config::Provider::Openai) => upstream::call(&http, &up, payload, &model.cfg, timeout, cancel, deltas, trace).await,
                 (Err(e), _) => Err(UpErr::Connect(format!("route: {e}"))),
             };
-            drop(permit);
             match res {
                 Ok(ok) => {
-                    if up.health.on_success() {
+                    if admission.success() {
                         app.emit_upstream(&up, "closed", None);
                     }
                     return Ok((ok, up));
                 }
                 Err(UpErr::Cancelled) => return Err(ExecErr::Cancelled),
                 Err(e @ UpErr::Timeout(_)) => {
-                    app.note_upstream_failure(&up, &e);
+                    app.note_upstream_failure(&up, &admission, &e);
                     return Err(ExecErr::Failed { code: "upstream_timeout", msg: e.message() });
                 }
                 Err(e @ UpErr::Interrupted(_)) => {
                     // Получатель стрима уже видел часть ответа — ни следующего апстрима, ни повтора.
-                    app.note_upstream_failure(&up, &e);
+                    app.note_upstream_failure(&up, &admission, &e);
                     return Err(ExecErr::Failed { code: "upstream_error", msg: e.message() });
                 }
                 Err(e) if e.failover() => {
-                    app.note_upstream_failure(&up, &e);
+                    app.note_upstream_failure(&up, &admission, &e);
                     last = e.message();
                     tracing::warn!(job_id, upstream = %up.id, error = %last, "upstream failed, trying next");
                 }
@@ -219,25 +232,43 @@ pub async fn execute(
     Err(ExecErr::Failed { code: "upstream_error", msg: last })
 }
 
-async fn run_async(app: &Arc<App>, model: &Arc<ModelRt>, up: Arc<UpstreamRt>, permit: OwnedSemaphorePermit, item: QItem, cancel: CancellationToken) {
-    let now = now_ms();
-    let row = match app.store.mark_running(&item.job_id, now).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return, // уже отменено или вытеснено
-        Err(e) => {
-            tracing::error!(job_id = %item.job_id, error = %e, "mark running failed");
-            return;
+async fn run_async(app: &Arc<App>, model: &Arc<ModelRt>, slot: Slot, item: QItem, cancel: CancellationToken) {
+    let mut delay = Duration::from_millis(250);
+    let row = loop {
+        match app.store.mark_running(&item.job_id, now_ms()).await {
+            Ok(Some(r)) => break r,
+            Ok(None) => return, // уже отменено или вытеснено
+            Err(e) => {
+                // Пока SQLite недоступен, сохраняем владение заданием, чтобы не потерять его
+                // между очередью в памяти и БД. При остановке запись подхватит восстановление.
+                tracing::error!(job_id = %item.job_id, error = %e, "mark running failed");
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = app.shutdown.cancelled() => return,
+                }
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
         }
     };
     let chat_kind = if row.chat_id > 0 { "private" } else { "group" };
-    let wait_ms = now - row.created_at;
+    let wait_ms = row.queued_ms.unwrap_or_default();
+    let max_wait = app.settings().queue.max_wait;
+    if delay > Duration::from_millis(250) && wait_ms >= (max_wait as i64) * 1000 && !cancel.is_cancelled() {
+        let msg = format!("job waited longer than MAX_WAIT ({max_wait}s)");
+        if let Ok(true) = app.store.finish_err(&row.job_id, "expired", "expired", &msg, None, now_ms()).await {
+            app.record(&model.name, None, &row.client, chat_kind, Some("expired"), Some(wait_ms), None, 0, 0);
+            app.emit_job(&row.job_id, "expired", &model.name, row.chat_id, Some("expired"));
+            app.delivery_wake.notify_one();
+        }
+        return;
+    }
     app.emit_job(&row.job_id, "running", &model.name, row.chat_id, None);
     tracing::info!(
         job_id = %row.job_id, client = %row.client, model = %model.name, chat_id = row.chat_id,
-        state = "running", wait_ms, upstream = %up.id, "job started"
+        state = "running", wait_ms, upstream = %slot.upstream.id, "job started"
     );
     let payload: Map<String, Value> = row.payload.as_deref().and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
-    let res = execute(app, &row.job_id, model, (up, permit), &payload, &cancel, None).await;
+    let res = execute(app, &row.job_id, model, slot, &payload, &cancel, None).await;
     let fin = now_ms();
     let log_content = app.settings().logging.content;
     match res {
@@ -277,7 +308,7 @@ async fn run_async(app: &Arc<App>, model: &Arc<ModelRt>, up: Arc<UpstreamRt>, pe
         }
         Err(ExecErr::Failed { code, msg }) => {
             // Резерв: следующая модель из цепочки fallback.
-            if let Some(next) = fallback_target(app, model, row.hops)
+            if let Some(next) = fallback_target(app, model, &row.model, row.hops)
                 && app.store.requeue(&row.job_id, &next, row.hops + 1).await.is_ok()
             {
                 let tier = if row.priority == 1 { TIER_PRIVATE } else { TIER_GROUP };
@@ -300,25 +331,26 @@ async fn run_async(app: &Arc<App>, model: &Arc<ModelRt>, up: Arc<UpstreamRt>, pe
     app.delivery_wake.notify_one();
 }
 
-/// Следующая резервная модель (`fallback[hops]`), если она есть в таблице.
-pub fn fallback_target(app: &App, model: &ModelRt, hops: i64) -> Option<String> {
+/// Продолжает цепочку исходной модели с позиции фактически использованной модели.
+fn fallback_target(app: &App, model: &Arc<ModelRt>, requested: &str, hops: i64) -> Option<String> {
+    if hops >= MAX_FALLBACK_HOPS as i64 {
+        return None;
+    }
     let routing = app.routing();
-    model.cfg.fallback.iter().skip(hops.max(0) as usize).find_map(|f| routing.resolve(f).map(|m| m.name.clone())).filter(|n| n != &model.name)
+    let chain = routing.resolve(requested).map(|root| routing.fallback_chain(root)).unwrap_or_default();
+    let (chain, start) = match chain.iter().position(|m| m.name == model.name) {
+        Some(i) => (chain, i + 1),
+        // У старых заданий исходный алиас мог исчезнуть или поменять модель.
+        None => (routing.fallback_chain(model.clone()), 1),
+    };
+    chain.into_iter().skip(start).find(|m| model_available(app, m)).map(|m| m.name.clone())
 }
 
-async fn run_sync(
-    app: &Arc<App>,
-    model: &Arc<ModelRt>,
-    up: Arc<UpstreamRt>,
-    permit: OwnedSemaphorePermit,
-    item: QItem,
-    mut ctx: SyncCtx,
-    cancel: CancellationToken,
-) {
+async fn run_sync(app: &Arc<App>, model: &Arc<ModelRt>, slot: Slot, item: QItem, mut ctx: SyncCtx, cancel: CancellationToken) {
     let started = now_ms();
     let wait_ms = started - item.created_at;
     app.emit_job(&item.job_id, "running", &model.name, 0, None);
-    let res = execute(app, &item.job_id, model, (up, permit), &ctx.payload, &cancel, ctx.deltas.as_ref()).await;
+    let res = execute(app, &item.job_id, model, slot, &ctx.payload, &cancel, ctx.deltas.as_ref()).await;
     // Итог попадает в журнал и в историю очереди (без текстов), как у обычных заданий.
     let mut rec = SyncRecord {
         job_id: &item.job_id,

@@ -41,6 +41,7 @@ function buildShell() {
   clear(root);
   const navLeft = h('div.nav-bar__side', { id: 'nav-left' });
   const navTitle = h('h1.nav-bar__title', 'LMQ');
+  const connection = h('div.nav-bar__connection', { role: 'status' });
   const navRight = h('div.nav-bar__side.nav-bar__side--right');
   const screen = h('main.app__screen', { id: 'screen', tabindex: '-1' });
   const tabs = h('nav.tab-bar', { 'aria-label': t('Разделы') });
@@ -66,11 +67,11 @@ function buildShell() {
     tabs.append(b);
   }
   root.append(
-    h('header.nav-bar', navLeft, navTitle, navRight),
+    h('header.nav-bar', navLeft, h('div.nav-bar__heading', navTitle, connection), navRight),
     h('div.app__views', screen),
     tabs,
   );
-  shell = { navLeft, navTitle, navRight, screen, tabs, badges };
+  shell = { navLeft, navTitle, navRight, screen, tabs, badges, connection };
 }
 
 function openMore() {
@@ -184,6 +185,54 @@ function updateBadges() {
 }
 
 function connect() {
+  let needsSync = false;
+  let syncing = false;
+  let retrySync;
+  let connectionLabel = '';
+
+  function showConnection() {
+    const label = !store.connected ? t('Связь потеряна') : syncing || needsSync ? t('Обновление данных') : '';
+    if (label === connectionLabel) return;
+    connectionLabel = label;
+    clear(shell.connection);
+    if (label) shell.connection.append(h('span.nav-bar__connection-state',
+      h('span.dot', { class: store.connected ? 'dot--run' : 'dot--bad', 'aria-hidden': 'true' }),
+      h('span.nav-bar__connection-label', label),
+    ));
+  }
+
+  async function sync() {
+    clearTimeout(retrySync);
+    if (syncing || !store.connected) return;
+    syncing = true;
+    showConnection();
+    try {
+      do {
+        needsSync = false;
+        const previous = store.overview;
+        const [settings, overview] = await Promise.all([
+          reloadSettings(),
+          api('/admin/api/overview'),
+        ]);
+        if (!store.connected || needsSync) continue;
+        applyUi(settings.file.ui, store.systemAccent);
+        // Если уже пришёл tick, его снимок важнее отдельного запроса.
+        if (store.overview === previous) {
+          store.overview = overview;
+          updateBadges();
+          emit('tick', overview);
+        }
+        emit('resync');
+      } while (needsSync && store.connected);
+    } catch (_) {
+      needsSync = true;
+      if (store.connected) retrySync = setTimeout(sync, 3000);
+    } finally {
+      syncing = false;
+      showConnection();
+    }
+  }
+
   const stop = events((type, data) => {
     if (type === 'tick') {
       store.overview = data;
@@ -194,12 +243,25 @@ function connect() {
         .then((s) => applyUi(s.file.ui, store.systemAccent))
         .catch(() => {});
     }
+    if (type === 'lagged') {
+      needsSync = true;
+      sync();
+    }
     emit(type, data);
   }, (ok) => {
     store.connected = ok;
+    if (!ok) {
+      needsSync = true;
+      clearTimeout(retrySync);
+    } else if (needsSync) sync();
+    showConnection();
     emit('connection', ok);
   });
-  window.addEventListener('beforeunload', stop);
+  window.addEventListener('beforeunload', () => {
+    stop();
+    store.connected = false;
+    clearTimeout(retrySync);
+  });
 }
 
 async function showLogin() {

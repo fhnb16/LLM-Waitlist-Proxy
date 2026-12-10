@@ -186,6 +186,9 @@ msgstr "Settings not saved"
 msgid "Не доставлено"
 msgstr "Not delivered"
 
+msgid "Не доставлено ({})"
+msgstr "Not delivered ({})"
+
 msgid "Новый ключ"
 msgstr "New key"
 
@@ -233,6 +236,9 @@ msgstr "Clear"
 
 msgid "Ошибки"
 msgstr "Errors"
+
+msgid "Ошибки ({})"
+msgstr "Errors ({})"
 
 msgid "память"
 msgstr "memory"

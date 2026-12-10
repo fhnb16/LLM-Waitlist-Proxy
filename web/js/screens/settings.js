@@ -1,7 +1,7 @@
 import { api, desktop } from '../api.js';
 import { t } from '../i18n.js';
 import { h, clear, hero, group, list, cell, cstate, field, input, combo, numberInput, select, switchEl, icon, toast, errorToast, callout, clone, navBtn, getPath, setPath, state, btn, copy, fmt, segmented } from '../ui.js';
-import { store, saveSettings, isLocked } from '../store.js';
+import { store, on, saveSettings, isLocked } from '../store.js';
 
 const LEVELS = ['error', 'warn', 'info', 'debug', 'trace'].map((v) => ({ value: v, label: v }));
 
@@ -428,6 +428,7 @@ function relayTools(ctx, save, isDirty) {
       clear(out).append(callout(e.message, 'error'));
     }
   }
+  ctx.onDestroy(on('resync', load));
   load();
   return h('div',
     info,
@@ -496,6 +497,7 @@ function socksTools(ctx, save, isDirty) {
       clear(out).append(callout(e.message, 'error'));
     }
   }
+  ctx.onDestroy(on('resync', () => load(false)));
   load(false);
   return h('div',
     info,

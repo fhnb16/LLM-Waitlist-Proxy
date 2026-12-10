@@ -1,6 +1,6 @@
 //! Таблица маршрутизации: модели → апстримы со слотами и выключателем (circuit breaker).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ pub struct HealthSnapshot {
 #[derive(Debug)]
 struct HealthState {
     breaker: Breaker,
+    generation: u64,
+    probing: bool,
     failures: u32,
     open_until: i64,
     last_error: Option<String>,
@@ -56,6 +58,8 @@ impl Default for Health {
         Self {
             s: Mutex::new(HealthState {
                 breaker: Breaker::Closed,
+                generation: 0,
+                probing: false,
                 failures: 0,
                 open_until: 0,
                 last_error: None,
@@ -70,24 +74,23 @@ impl Default for Health {
 }
 
 impl Health {
-    /// Можно ли сейчас отдавать задания. Разомкнутый выключатель по истечении паузы
-    /// переходит в полуоткрытое состояние: одно задание проверяет апстрим.
+    /// Проверка доступности без захвата пробы. Панель и приём запросов используют её для чтения.
     pub fn available(&self, cfg: &BreakerCfg) -> bool {
-        if !cfg.enabled {
-            return true;
-        }
+        !cfg.enabled || self.s.lock().available()
+    }
+
+    /// Захватывает единственную пробу при выдаче слота, в том числе после ожидания семафора.
+    pub(crate) fn admit(self: &Arc<Self>, cfg: &BreakerCfg) -> Option<Admission> {
         let mut s = self.s.lock();
-        match s.breaker {
-            Breaker::Closed | Breaker::HalfOpen => true,
-            Breaker::Open => {
-                if now_ms() >= s.open_until {
-                    s.breaker = Breaker::HalfOpen;
-                    true
-                } else {
-                    false
-                }
-            }
+        if cfg.enabled && (!s.available() || s.probing) {
+            return None;
         }
+        let probe = cfg.enabled && s.breaker != Breaker::Closed;
+        if probe {
+            s.breaker = Breaker::HalfOpen;
+            s.probing = true;
+        }
+        Some(Admission { health: self.clone(), generation: s.generation, probe })
     }
 
     pub fn breaker(&self) -> Breaker {
@@ -96,34 +99,12 @@ impl Health {
 
     /// Успешный запрос. Возвращает `true`, если выключатель замкнулся (апстрим вернулся).
     pub fn on_success(&self) -> bool {
-        let mut s = self.s.lock();
-        let was_open = s.breaker != Breaker::Closed;
-        s.breaker = Breaker::Closed;
-        s.failures = 0;
-        s.last_ok_at = Some(now_ms());
-        s.reachable = Some(true);
-        was_open
+        self.s.lock().on_success()
     }
 
     /// Неудача (соединение, 5xx, таймаут). Возвращает `true`, если выключатель разомкнулся.
     pub fn on_failure(&self, err: &str, cfg: &BreakerCfg) -> bool {
-        let mut s = self.s.lock();
-        s.failures += 1;
-        s.last_error = Some(err.to_string());
-        s.last_fail_at = Some(now_ms());
-        if !cfg.enabled {
-            return false;
-        }
-        let should_open = s.breaker == Breaker::HalfOpen || s.failures >= cfg.failure_threshold.max(1);
-        if should_open && s.breaker != Breaker::Open {
-            s.breaker = Breaker::Open;
-            s.open_until = now_ms() + (cfg.open_seconds as i64) * 1000;
-            return true;
-        }
-        if s.breaker == Breaker::Open {
-            s.open_until = now_ms() + (cfg.open_seconds as i64) * 1000;
-        }
-        false
+        self.s.lock().on_failure(err, cfg)
     }
 
     /// Итог фоновой проверки доступности.
@@ -159,8 +140,82 @@ impl Health {
     /// Ручной сброс из панели.
     pub fn reset(&self) {
         let mut s = self.s.lock();
-        s.breaker = Breaker::Closed;
+        s.transition(Breaker::Closed);
         s.failures = 0;
+    }
+}
+
+impl HealthState {
+    fn available(&self) -> bool {
+        match self.breaker {
+            Breaker::Closed | Breaker::HalfOpen => true,
+            Breaker::Open => now_ms() >= self.open_until,
+        }
+    }
+
+    fn transition(&mut self, breaker: Breaker) {
+        self.breaker = breaker;
+        self.generation = self.generation.wrapping_add(1);
+        self.probing = false;
+    }
+
+    fn on_success(&mut self) -> bool {
+        let was_open = self.breaker != Breaker::Closed;
+        if was_open {
+            self.transition(Breaker::Closed);
+        }
+        self.failures = 0;
+        self.last_ok_at = Some(now_ms());
+        self.reachable = Some(true);
+        was_open
+    }
+
+    fn on_failure(&mut self, err: &str, cfg: &BreakerCfg) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        self.last_error = Some(err.to_string());
+        self.last_fail_at = Some(now_ms());
+        if !cfg.enabled {
+            return false;
+        }
+        if self.breaker == Breaker::HalfOpen || self.failures >= cfg.failure_threshold.max(1) {
+            let opened = self.breaker != Breaker::Open;
+            if opened {
+                self.transition(Breaker::Open);
+            }
+            self.open_until = now_ms() + (cfg.open_seconds as i64) * 1000;
+            return opened;
+        }
+        false
+    }
+}
+
+/// Результаты запросов до размыкания или ручного сброса не меняют новое состояние.
+pub(crate) struct Admission {
+    health: Arc<Health>,
+    generation: u64,
+    probe: bool,
+}
+
+impl Admission {
+    pub(crate) fn success(&self) -> bool {
+        let mut s = self.health.s.lock();
+        s.generation == self.generation && s.on_success()
+    }
+
+    pub(crate) fn failure(&self, err: &str, cfg: &BreakerCfg) -> bool {
+        let mut s = self.health.s.lock();
+        s.generation == self.generation && s.on_failure(err, cfg)
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if self.probe {
+            let mut s = self.health.s.lock();
+            if s.generation == self.generation {
+                s.probing = false;
+            }
+        }
     }
 }
 
@@ -218,6 +273,8 @@ pub struct Routing {
     pub models: BTreeMap<String, Arc<ModelRt>>,
     pub aliases: BTreeMap<String, String>,
 }
+
+pub(crate) const MAX_FALLBACK_HOPS: usize = 8;
 
 /// Полный адрес чата из того, что вставил человек: `…/v1` → `…/v1/chat/completions`,
 /// `…/v1/models` → `…/v1/chat/completions`, голый `http://host:port` →
@@ -335,6 +392,25 @@ impl Routing {
         self.aliases.get(name).and_then(|t| self.models.get(t)).cloned()
     }
 
+    /// Список в порядке обхода: сначала каждый резерв и его цепочка, затем следующий резерв.
+    /// Алиасы, повторяющиеся ссылки и циклы не приводят к повторному запуску той же модели.
+    pub(crate) fn fallback_chain(&self, root: Arc<ModelRt>) -> Vec<Arc<ModelRt>> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(model) = pending.pop() {
+            if !seen.insert(model.name.clone()) {
+                continue;
+            }
+            pending.extend(model.cfg.fallback.iter().rev().filter_map(|name| self.resolve(name)));
+            chain.push(model);
+            if chain.len() > MAX_FALLBACK_HOPS {
+                break;
+            }
+        }
+        chain
+    }
+
     pub fn upstreams(&self) -> impl Iterator<Item = &Arc<UpstreamRt>> {
         self.models.values().flat_map(|m| m.upstreams.iter())
     }
@@ -363,19 +439,28 @@ mod tests {
 
     #[test]
     fn breaker_opens_and_half_opens() {
-        let h = Health::default();
+        let h = Arc::new(Health::default());
         let cfg = BreakerCfg { enabled: true, failure_threshold: 2, open_seconds: 0, health_interval: 0 };
         assert!(h.available(&cfg));
+        let stale = h.admit(&cfg).unwrap();
         assert!(!h.on_failure("e", &cfg));
         assert!(h.on_failure("e", &cfg));
         assert_eq!(h.breaker(), Breaker::Open);
-        // open_seconds = 0: сразу полуоткрыт.
+        // Проверка доступности не меняет состояние и не занимает пробу.
         assert!(h.available(&cfg));
+        assert_eq!(h.breaker(), Breaker::Open);
+        let probe = h.admit(&cfg).unwrap();
         assert_eq!(h.breaker(), Breaker::HalfOpen);
-        // В полуоткрытом одна неудача снова размыкает.
-        assert!(h.on_failure("e", &cfg));
-        assert!(h.available(&cfg));
-        assert!(h.on_success());
+        assert!(!stale.success());
+        assert!(h.admit(&cfg).is_none());
+        // Отмена оставляет место следующей пробе.
+        drop(probe);
+        let probe = h.admit(&cfg).unwrap();
+        assert!(probe.failure("e", &cfg));
+        let next = h.admit(&cfg).unwrap();
+        drop(probe);
+        assert!(h.admit(&cfg).is_none());
+        assert!(next.success());
         assert_eq!(h.breaker(), Breaker::Closed);
     }
 

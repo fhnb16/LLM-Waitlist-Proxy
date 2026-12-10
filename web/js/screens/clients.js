@@ -2,7 +2,7 @@ import { api } from '../api.js';
 import { t } from '../i18n.js';
 import { barChart, sparkline } from '../charts.js';
 import { h, clear, hero, group, list, cell, field, input, switchEl, btn, fmt, modal, toast, errorToast, confirmDialog, state, showSecret, navBtn, callout } from '../ui.js';
-import { reloadSettings } from '../store.js';
+import { on, reloadSettings } from '../store.js';
 
 export async function render(ctx) {
   ctx.title(t('Клиенты'));
@@ -119,5 +119,6 @@ export async function render(ctx) {
     });
   }
 
+  ctx.onDestroy(on('resync', load));
   await load();
 }

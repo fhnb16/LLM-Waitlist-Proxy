@@ -89,6 +89,7 @@ export async function render(ctx) {
       clear(listBox).append(callout(e.message, 'error'));
     }
   }
-  await load();
   ctx.onDestroy(on('debug_callback', load));
+  ctx.onDestroy(on('resync', load));
+  await load();
 }

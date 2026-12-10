@@ -75,32 +75,44 @@ component NavItem inherits Rectangle {
 
 /// Подтверждение действия поверх окна.
 component ConfirmDialog inherits Rectangle {
-    background: #00000066;
+    background: Theme.dialog-scrim;
     TouchArea { }
-    Card {
-        width: min(440px, root.width - 32px);
-        height: cbox.preferred-height;
-        background: Theme.dark ? #2b2b2b : #ffffff;
-        drop-shadow-blur: 24px;
-        drop-shadow-color: #00000055;
-        cbox := VerticalLayout {
-            padding: 24px;
-            spacing: 12px;
-            Text { text: UiData.confirm-title; font-size: 20px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
-            Text { text: UiData.confirm-text; font-size: 14px; color: Theme.text-2; wrap: word-wrap; }
-            HorizontalLayout {
-                padding-top: 12px;
-                spacing: 8px;
-                Button {
-                    horizontal-stretch: 1;
-                    text: UiData.confirm-ok;
-                    primary: true;
-                    clicked => { UiActions.confirm-accept(); }
-                }
-                Button {
-                    horizontal-stretch: 1;
-                    text: @tr("Отмена");
-                    clicked => { UiActions.confirm-dismiss(); }
+    keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        init => { keys.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                UiActions.confirm-dismiss();
+                return accept;
+            }
+            return reject;
+        }
+        Card {
+            width: min(440px, root.width - 32px);
+            height: cbox.preferred-height;
+            background: Theme.dialog;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: Theme.dialog-shadow;
+            cbox := VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text { text: UiData.confirm-title; font-size: 20px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                Text { text: UiData.confirm-text; font-size: 14px; color: Theme.text-2; wrap: word-wrap; }
+                HorizontalLayout {
+                    padding-top: 12px;
+                    spacing: 8px;
+                    Button {
+                        horizontal-stretch: 1;
+                        text: UiData.confirm-ok;
+                        primary: true;
+                        clicked => { UiActions.confirm-accept(); }
+                    }
+                    Button {
+                        horizontal-stretch: 1;
+                        text: @tr("Отмена");
+                        clicked => { UiActions.confirm-dismiss(); }
+                    }
                 }
             }
         }
@@ -109,14 +121,14 @@ component ConfirmDialog inherits Rectangle {
 
 /// Секрет, показанный один раз (ключ клиента).
 component SecretDialog inherits Rectangle {
-    background: #00000066;
+    background: Theme.dialog-scrim;
     TouchArea { }
     Card {
         width: min(520px, root.width - 32px);
         height: sbox.preferred-height;
-        background: Theme.dark ? #2b2b2b : #ffffff;
+        background: Theme.dialog;
         drop-shadow-blur: 24px;
-        drop-shadow-color: #00000055;
+        drop-shadow-color: Theme.dialog-shadow;
         sbox := VerticalLayout {
             padding: 24px;
             spacing: 12px;

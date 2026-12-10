@@ -66,12 +66,7 @@ impl Secrets {
 fn write_file(path: &Path, f: &SecretsFile) -> Result<()> {
     let json = serde_json::to_vec(f)?;
     let data = protect(&json)?;
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    std::fs::write(path, data).with_context(|| format!("write {}", path.display()))?;
-    super::paths::restrict_permissions(path)?;
-    Ok(())
+    super::paths::write_atomic(path, &data, false)
 }
 
 #[cfg(windows)]

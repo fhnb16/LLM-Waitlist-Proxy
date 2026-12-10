@@ -61,6 +61,38 @@ async fn alias_and_fallback_report_actual_model() {
 }
 
 #[tokio::test]
+async fn fallback_visits_nested_models_then_remaining_branches() {
+    let bad = failing_upstream(500).await;
+    let good = upstream("ответ из второго резерва", 0).await;
+    let bad_url = url(&bad);
+    let models = format!(
+        "  m:\n    fallback: [first, second]\n    upstreams: [{{url: {bad_url}}}]\n  first:\n    fallback: [m, nested]\n    upstreams: [{{url: {bad_url}}}]\n  nested:\n    upstreams: [{{url: {bad_url}}}]\n  second:\n    upstreams: [{{url: {}}}]\n",
+        url(&good)
+    );
+    let env = start(&models, &[("UPSTREAM_RETRIES", "0")], bot_ok().await).await;
+    assert_eq!(post_job(&env, job("chain", -1, "x")).await.0, StatusCode::ACCEPTED);
+    let b = wait_callback(&env.bot, "chain", 10).await;
+    assert_eq!(b["model"], "second");
+    assert_eq!(job_row(&env, "chain").await.hops, 3);
+
+    let cfg = env.core.app.settings().breaker.clone();
+    for model in ["m", "first", "nested"] {
+        let routing = env.core.app.routing();
+        let health = &routing.models[model].upstreams[0].health;
+        for _ in 0..cfg.failure_threshold {
+            health.on_failure("апстрим недоступен", &cfg);
+        }
+    }
+    assert_eq!(post_job(&env, job("chain-intake", -2, "x")).await.0, StatusCode::ACCEPTED);
+    assert_eq!(wait_callback(&env.bot, "chain-intake", 10).await["model"], "second");
+
+    env.core.app.routing().models["m"].upstreams[0].health.reset();
+    assert_eq!(post_job(&env, job("chain-existing-breakers", -3, "x")).await.0, StatusCode::ACCEPTED);
+    assert_eq!(wait_callback(&env.bot, "chain-existing-breakers", 10).await["model"], "second");
+    assert_eq!(job_row(&env, "chain-existing-breakers").await.hops, 1);
+}
+
+#[tokio::test]
 async fn schedule_pause_intake() {
     let up = upstream("OK", 0).await;
     let models = format!("  m:\n    upstreams:\n      - url: {}\n", url(&up));

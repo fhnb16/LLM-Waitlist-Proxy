@@ -12,7 +12,7 @@
 # Секреты (callback.token, api_key апстримов, токены) панель хранит зашифрованными: `enc:…`.
 # Открытое значение, вписанное вручную, зашифруется при следующем сохранении из панели.
 
-schema_version: 1
+schema_version: 3
 
 server:
   listen: 127.0.0.1:8800          # LISTEN — API для бота. Наружу только через HTTPS-прокси.
@@ -24,7 +24,7 @@ server:
   admin_cors_origins: []
 
 queue:
-  max_queue: 200                  # MAX_QUEUE — всего в очереди, сверх — 429 + Retry-After
+  max_queue: 200                  # MAX_QUEUE — ожидание, включая sync. Сверх — 429 + Retry-After.
   max_queue_per_chat: 5           # MAX_QUEUE_PER_CHAT
   max_wait: 300                   # MAX_WAIT, с — не начатое задание становится expired
   upstream_timeout: 120           # UPSTREAM_TIMEOUT, с
@@ -122,6 +122,8 @@ models:
       # - url: http://10.0.0.12:8080/v1/chat/completions
       #   model: qwen3-27b
       #   slots: 2
+      #   name: qwen-lan          # уникальное имя апстрима для панели и статистики
+      #   timeout: 0              # секунды, 0 — общий UPSTREAM_TIMEOUT
       #   api_key: ''
       #   stream: false
       #   interface: ''           # пусто — как в network.upstream; system — маршрут ОС; happ-tun — VPN; Ethernet — физический адаптер
@@ -131,7 +133,7 @@ models:
       temperature: 0.7
       max_tokens: 1024
     force: {}                     # перекрывают присланное
-    fallback: [gpt-oss-20b]       # при ошибке, переполнении или исключённом апстриме
+    fallback: [gpt-oss-20b]       # по порядку, включая цепочки резервных моделей
     max_queue: 100
     enabled: true
     vision: false                 # true — модель понимает картинки, /v1/models сообщит об этом боту
@@ -180,7 +182,7 @@ engines:
     autostart: true
     restart_on_crash: true
     max_restarts_per_hour: 5
-    health_url: ''                # пусто — /health
+    health_url: ''                # пусто — адрес по типу движка (/health для llama.cpp и vLLM)
     ready_timeout: 600
 
 # Расписание: пауза приёма (503 + Retry-After), пауза выдачи или «тихие часы» с меньшим числом слотов.

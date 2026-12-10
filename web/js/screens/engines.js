@@ -83,9 +83,9 @@ export async function render(ctx) {
     }))));
     box.append(h('p.footnote', t('Чтобы модель отправляла задания движку, выберите его в апстриме модели: адрес и слоты подставятся сами.')));
   };
-  await load();
   ctx.onDestroy(on('engine', load));
   ctx.onDestroy(on('settings', load));
+  await load();
 }
 
 function addEngine(ctx) {
@@ -291,7 +291,6 @@ async function renderEngine(ctx, id) {
   const logBox = h('div');
   root.append(status, gpuBox, h('h2.group__title', t('Вывод движка')), logBox, form);
   paintForm();
-  await loadInfo();
   paintGpu();
   const lv = logView(logBox, {
     load: async () => (await api(`/admin/api/engines/${encodeURIComponent(id)}/logs?tail=2000`)).items.map(toLine),
@@ -300,11 +299,14 @@ async function renderEngine(ctx, id) {
   });
   ctx.onDestroy(on('engine_log', (ev) => { if (ev.id === id) lv.push(toLine(ev.line)); }));
   ctx.onDestroy(on('engine', (ev) => { if (ev.id === id) loadInfo(); }));
+  ctx.onDestroy(on('resync', lv.reload));
+  ctx.onDestroy(on('resync', loadInfo));
   ctx.onDestroy(on('tick', paintGpu));
   ctx.onDestroy(() => lv.destroy());
   ctx.onDestroy(() => {
     if (dirty) toast(t('Изменения движка не сохранены'), 'warn');
   });
+  await loadInfo();
 }
 
 function toLine(l) {

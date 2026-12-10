@@ -1,60 +1,68 @@
 import { api } from '../api.js';
 import { t } from '../i18n.js';
-import { h, clear, hero, group, list, cell, segmented, cstate, fmt, btn, toast, errorToast, confirmDialog, jobState, state, loader, debounce, callout } from '../ui.js';
+import { h, clear, hero, group, list, cell, select, cstate, fmt, btn, toast, errorToast, confirmDialog, jobState, state, loader, debounce, callout } from '../ui.js';
 import { on } from '../store.js';
-
-const FILTERS = [
-  { value: 'active', label: 'Активные' },
-  { value: 'done', label: 'Готово' },
-  { value: 'failed', label: 'Ошибки' },
-  { value: 'dead', label: 'Не доставлено' },
-  { value: '', label: 'Все' },
-];
 
 export async function render(ctx) {
   if (ctx.parts[1]) return renderJob(ctx, ctx.parts[1]);
   ctx.title(t('Очередь'));
   const root = ctx.root;
-  let filter = ctx.params.get('state') ?? 'active';
-  let query = '';
+  const filters = [
+    { value: '', label: t('Все') },
+    { value: 'active', label: t('Активные') },
+    { value: 'queued', label: t('В очереди') },
+    { value: 'running', label: t('Выполняются') },
+    { value: 'done', label: t('Готово') },
+    { value: 'failed', label: t('Ошибки') },
+    { value: 'dead', label: t('Не доставлено') },
+    { value: 'pending_delivery', label: t('Доставляются') },
+    { value: 'expired', label: t('Истекло') },
+    { value: 'cancelled', label: t('Отменено') },
+    { value: 'superseded', label: t('Вытеснено') },
+  ];
+  const initialFilter = ctx.params.get('state');
   let offset = 0;
+  let loadSeq = 0;
   const PAGE = 50;
 
   const counts = h('p.hero__sub');
-  const seg = segmented(FILTERS.map((f) => ({ value: f.value, label: t(f.label) })), filter, (v) => {
-    filter = v;
-    offset = 0;
-    load();
-  });
+  const filter = select(filters, filters.some((f) => f.value === initialFilter) ? initialFilter : 'active', { id: 'queue-state', class: 'toolbar__select' });
   const search = h('input.search__input', { type: 'search', placeholder: t('job_id, chat_id или клиент'), 'aria-label': t('Поиск') });
   search.addEventListener('input', debounce(() => {
-    query = search.value;
     offset = 0;
     load();
   }, 250));
   const box = h('div');
   const bulk = h('div.actions');
+  filter.addEventListener('change', () => {
+    offset = 0;
+    clear(box);
+    load();
+  });
   root.append(
     h('header.hero', h('h1.hero__title', t('Очередь')), counts),
     h('div.search', h('div.search__box', h('span', { 'aria-hidden': 'true' }, '⌕'), search)),
-    h('div.toolbar.toolbar--tight', seg),
+    h('div.toolbar.toolbar--tight', h('label.toolbar__label', { for: 'queue-state' }, t('Состояние')), filter),
     box,
     bulk,
   );
 
   async function load() {
+    if (!ctx.alive()) return;
+    const seq = ++loadSeq;
     if (!box.firstChild) box.append(loader());
     let data;
     try {
       const qs = new URLSearchParams({ limit: String(PAGE), offset: String(offset) });
-      if (filter) qs.set('state', filter);
-      if (query.trim()) qs.set('q', query.trim());
+      if (filter.value) qs.set('state', filter.value);
+      const query = search.value.trim();
+      if (query) qs.set('q', query);
       data = await api('/admin/api/jobs?' + qs);
     } catch (e) {
-      clear(box).append(callout(e.message, 'error'));
+      if (ctx.alive() && seq === loadSeq) clear(box).append(callout(e.message, 'error'));
       return;
     }
-    if (!ctx.alive()) return;
+    if (!ctx.alive() || seq !== loadSeq) return;
     const c = data.counts || {};
     counts.textContent = [
       t('в очереди: {n}', { n: c.queued || 0 }),
@@ -64,7 +72,7 @@ export async function render(ctx) {
     ].join(' · ');
     clear(box);
     if (!data.items.length) {
-      box.append(state(t('Пусто'), filter === 'active' ? t('Сейчас нет заданий в очереди.') : t('Нет заданий с таким фильтром.')));
+      box.append(state(t('Пусто'), filter.value === 'active' ? t('Сейчас нет заданий в очереди.') : t('Нет заданий с таким фильтром.')));
     } else {
       box.append(list(...data.items.map((j) => jobCell(ctx, j))));
       const pager = h('div.btn-row', { style: { marginTop: '12px' } });
@@ -102,9 +110,10 @@ export async function render(ctx) {
     }));
   }
 
-  await load();
   const refresh = debounce(load, 800);
   ctx.onDestroy(on('job', refresh));
+  ctx.onDestroy(on('resync', load));
+  await load();
 }
 
 function jobCell(ctx, j) {
@@ -136,15 +145,17 @@ async function renderJob(ctx, id) {
   const root = ctx.root;
   const box = h('div', loader());
   root.append(box);
+  let loadSeq = 0;
   async function load() {
+    const seq = ++loadSeq;
     let j;
     try {
       j = await api('/admin/api/jobs/' + encodeURIComponent(id));
     } catch (e) {
-      clear(box).append(state(t('Задание не найдено'), e.message));
+      if (ctx.alive() && seq === loadSeq) clear(box).append(state(t('Задание не найдено'), e.message));
       return;
     }
-    if (!ctx.alive()) return;
+    if (!ctx.alive() || seq !== loadSeq) return;
     const st = jobState(j.public_state);
     const rows = [
       cell({ label: t('Состояние'), extra: cstate(st.label, st.kind) }),
@@ -219,7 +230,8 @@ async function renderJob(ctx, id) {
       actions,
     );
   }
-  await load();
   const refresh = debounce(load, 500);
   ctx.onDestroy(on('job', (e) => { if (e.job_id === id) refresh(); }));
+  ctx.onDestroy(on('resync', load));
+  await load();
 }

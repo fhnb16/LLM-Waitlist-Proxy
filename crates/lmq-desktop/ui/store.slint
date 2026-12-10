@@ -33,6 +33,7 @@ export global UiData {
     in property <[JobRow]> jobs;
     in property <string> jobs-total;
     in property <int> dead-count;
+    in property <int> failed-count;
     in property <Chart> wait-hist;
 
     // Движки
@@ -104,6 +105,7 @@ export global UiActions {
     callback copy(string);
 
     callback jobs-reload();
+    callback open-jobs(string);
     callback cancel-job(string);
     callback redeliver-job(string);
     callback redeliver-all();

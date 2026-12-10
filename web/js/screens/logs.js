@@ -24,4 +24,6 @@ export async function render(ctx) {
     filename: 'lmq-log.txt',
   });
   ctx.onDestroy(on('log', (e) => lv.push(toLine(e))));
+  ctx.onDestroy(on('resync', lv.reload));
+  ctx.onDestroy(lv.destroy);
 }

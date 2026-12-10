@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::app::App;
 use crate::callback::validate_url;
 use crate::engines::EngineStatus;
-use crate::queue::{QItem, SyncCtx, SyncResult, TIER_GROUP, TIER_PRIVATE, TIER_SYNC};
+use crate::queue::{QItem, Queue, SyncCtx, SyncResult, TIER_GROUP, TIER_PRIVATE, TIER_SYNC};
 use crate::routing::ModelRt;
 use crate::store::{NewJob, SyncRecord};
 use crate::upstream::{Delta, DeltaTx, QUEUE_FIELDS};
@@ -150,6 +150,7 @@ pub async fn submit(app: &Arc<App>, client: &str, body: Map<String, Value>, opts
         Some(_) => return Err(ApiError::new(400, "job_id must be 1-64 chars of [A-Za-z0-9_-]")),
         None => random_hex(12),
     };
+    let admission = app.submit_gate.lock().await;
     // Повтор того же job_id — текущий статус, второе задание не создаётся.
     if chat_id != 0
         && let Ok(Some(existing)) = app.store.get_job(&job_id).await
@@ -162,18 +163,14 @@ pub async fn submit(app: &Arc<App>, client: &str, body: Map<String, Value>, opts
     }
 
     // Резерв при недоступности модели: открытый выключатель или переполнение модели.
-    let mut hops = 0usize;
+    let mut fallbacks = routing.fallback_chain(model.clone()).into_iter().skip(1);
     loop {
         let full = model.cfg.max_queue.is_some_and(|mq| app.queue.queued_in_model(&model.name) >= mq as usize);
         if model_available(app, &model) && !full {
             break;
         }
-        let next = model.cfg.fallback.get(hops).and_then(|f| routing.resolve(f));
-        match next {
-            Some(n) if n.name != model.name && hops < 8 => {
-                hops += 1;
-                model = n;
-            }
+        match fallbacks.next() {
+            Some(n) => model = n,
             _ if full => {
                 return Err(ApiError::new(429, "queue is full").retry(retry_after_full(app, &model)));
             }
@@ -195,7 +192,10 @@ pub async fn submit(app: &Arc<App>, client: &str, body: Map<String, Value>, opts
 
     // Синхронный режим (§2.3).
     if chat_id == 0 {
-        return submit_sync(app, client, &requested, &model, payload, opts.deltas).await;
+        if app.queue.total_queued() >= cfg.queue.max_queue as usize {
+            return Err(ApiError::new(429, "queue is full").retry(retry_after_full(app, &model)));
+        }
+        return submit_sync(app, client, &requested, &model, payload, opts.deltas, admission).await;
     }
 
     if protocol1 && !(cfg.protocol1.enabled && !cfg.protocol1.telegram_bot_token.is_empty()) {
@@ -277,6 +277,7 @@ pub async fn submit(app: &Arc<App>, client: &str, body: Map<String, Value>, opts
     }
     let tier = if priority == 1 { TIER_PRIVATE } else { TIER_GROUP };
     app.queue.push(&model.name, tier, QItem { job_id: job_id.clone(), chat_id, created_at, client: client.to_string(), sync: None });
+    drop(admission);
     app.emit_job(&job_id, "queued", &model.name, chat_id, None);
     let body = queued_body(app, &job_id, &model.name, "queued");
     tracing::info!(
@@ -286,6 +287,27 @@ pub async fn submit(app: &Arc<App>, client: &str, body: Map<String, Value>, opts
     Ok(Submitted::Queued { status: 202, body })
 }
 
+struct SyncRequest<'a> {
+    queue: &'a Queue,
+    pending: Option<&'a str>,
+}
+
+impl SyncRequest<'_> {
+    fn cancel(&mut self) {
+        if let Some(job_id) = self.pending.take()
+            && !self.queue.remove_sync(job_id)
+        {
+            self.queue.cancel_running(job_id);
+        }
+    }
+}
+
+impl Drop for SyncRequest<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 async fn submit_sync(
     app: &Arc<App>,
     client: &str,
@@ -293,6 +315,7 @@ async fn submit_sync(
     model: &Arc<ModelRt>,
     payload: Map<String, Value>,
     deltas: Option<DeltaTx>,
+    admission: tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<Submitted, ApiError> {
     let cfg = app.settings();
     let job_id = format!("sync-{}", random_hex(8));
@@ -318,6 +341,9 @@ async fn submit_sync(
             }),
         },
     );
+    drop(admission);
+    // Закрытие HTTP-обработчика также отменяет запрос без SSE.
+    let mut request = SyncRequest { queue: &app.queue, pending: Some(&job_id) };
     app.emit_job(&job_id, "queued", &model.name, 0, None);
     tracing::debug!(job_id = %job_id, client, model = %model.name, stream = deltas.is_some(), "sync request queued");
     let deadline = tokio::time::sleep(Duration::from_secs(cfg.queue.sync_timeout.max(1)));
@@ -340,14 +366,15 @@ async fn submit_sync(
                 }
                 _ => forwarding = false,
             },
-            r = &mut rx => break Some(r),
+            r = &mut rx => {
+                request.pending = None;
+                break Some(r);
+            }
             _ = &mut gone, if forwarding => {
                 // Клиент закрыл соединение: дальше генерировать некому.
                 forwarding = false;
                 tracing::info!(job_id = %job_id, client, model = %model.name, "stream client disconnected, request cancelled");
-                if !app.queue.remove_sync(&job_id) {
-                    app.queue.cancel_running(&job_id);
-                }
+                request.cancel();
             }
             _ = &mut deadline, if !started => break None,
         }
@@ -377,9 +404,7 @@ async fn submit_sync(
                 job_id = %job_id, client, model = %model.name, chat_id = 0, state = "failed", error_code = "upstream_timeout",
                 timeout_s = cfg.queue.sync_timeout, "sync request timed out"
             );
-            if !app.queue.remove_sync(&job_id) {
-                app.queue.cancel_running(&job_id);
-            }
+            request.cancel();
             app.emit_job(&job_id, "failed", &model.name, 0, Some("upstream_timeout"));
             Err(ApiError::new(504, format!("no answer within SYNC_TIMEOUT ({}s)", cfg.queue.sync_timeout)))
         }

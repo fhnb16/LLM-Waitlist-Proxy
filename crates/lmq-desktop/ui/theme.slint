@@ -34,6 +34,9 @@ export global Theme {
     // различимая и при дальтонизме.
     out property <brush> series-2: warm-accent ? (dark ? #60cdff : #005fb8) : (dark ? #ffb463 : #c25e00);
     out property <brush> tooltip: dark ? #2c2c2c : #f9f9f9;
+    out property <brush> dialog: dark ? #2b2b2b : #ffffff;
+    out property <brush> dialog-scrim: #00000066;
+    out property <color> dialog-shadow: #00000055;
 
     public pure function tone(kind: string) -> brush {
         if (kind == "ok" || kind == "run") {

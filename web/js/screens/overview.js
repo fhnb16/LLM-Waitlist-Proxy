@@ -51,6 +51,9 @@ export async function render(ctx) {
 
   const head = h('div');
   const banners = h('div');
+  const failedJobs = h('a', { href: '#/queue?state=failed', hidden: true });
+  const deadJobs = h('a', { href: '#/queue?state=dead', hidden: true });
+  const jobAlerts = h('div.banner.banner--warn', { hidden: true }, h('div.banner__links', failedJobs, deadJobs));
   const kpi = h('div.kpi');
   const rangeSeg = segmented(RANGES.map((r) => ({ value: r, label: t(r) })), range, (v) => {
     range = v;
@@ -74,6 +77,7 @@ export async function render(ctx) {
   root.append(
     head,
     banners,
+    jobAlerts,
     kpi,
     h('div.toolbar.toolbar--tight', h('span.toolbar__label', t('Период')), rangeSeg),
     h('div.plots', plotQueue, plotJobs, plotWait, plotLat, plotTps, plotHist),
@@ -115,6 +119,14 @@ export async function render(ctx) {
     }
     const down = o.models.flatMap((m) => m.upstreams.filter((u) => u.health.breaker === 'open').map((u) => u.id));
     if (down.length) banners.append(h('div.banner.banner--danger', h('span.banner__title', t('Апстримы исключены выключателем')), down.join(', ')));
+
+    const failed = o.counts?.failed || 0;
+    const dead = o.counts?.dead || 0;
+    failedJobs.hidden = !failed;
+    failedJobs.textContent = t('ошибок {n}', { n: fmt.num(failed) });
+    deadJobs.hidden = !dead;
+    deadJobs.textContent = t('не доставлено: {n}', { n: fmt.num(dead) });
+    jobAlerts.hidden = !failed && !dead;
 
     // KPI
     const slots = o.models.reduce((a, m) => a + m.slots, 0);
@@ -201,14 +213,18 @@ export async function render(ctx) {
     }
   }
 
+  let statsSeq = 0;
   async function loadStats() {
+    const seq = ++statsSeq;
+    let data;
     try {
-      series = await api('/admin/api/stats?range=' + range);
+      data = await api('/admin/api/stats?range=' + range);
     } catch (e) {
-      errorToast(e);
+      if (ctx.alive() && seq === statsSeq) errorToast(e);
       return;
     }
-    if (!ctx.alive()) return;
+    if (!ctx.alive() || seq !== statsSeq) return;
+    series = data;
     const tf = tFormat(range);
     const pts = series.points;
     const common = { tFormat: tf, tipTitle: (ts) => new Date(ts).toLocaleString([], { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) };
@@ -239,8 +255,9 @@ export async function render(ctx) {
   }
 
   paint();
-  await loadStats();
   const timer = setInterval(() => loadStats(), range === '5m' ? 10000 : 30000);
   ctx.onDestroy(() => clearInterval(timer));
   ctx.onDestroy(on('tick', paint));
+  ctx.onDestroy(on('resync', loadStats));
+  await loadStats();
 }

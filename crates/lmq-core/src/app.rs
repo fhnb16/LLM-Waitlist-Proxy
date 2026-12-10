@@ -64,6 +64,8 @@ pub struct App {
     pub metrics: Metrics,
     pub events: EventBus,
     pub queue: Queue,
+    /// Сериализует проверку лимитов и постановку задания.
+    pub(crate) submit_gate: tokio::sync::Mutex<()>,
     pub delivery_wake: Notify,
     /// Запросы к апстримам и Telegram.
     pub http: reqwest::Client,
@@ -144,14 +146,14 @@ impl App {
         self.events.emit(Event::Upstream { id: up.id.clone(), model: up.model.clone(), state: state.to_string(), error });
     }
 
-    pub fn note_upstream_failure(&self, up: &UpstreamRt, e: &UpErr) {
+    pub(crate) fn note_upstream_failure(&self, up: &UpstreamRt, admission: &crate::routing::Admission, e: &UpErr) {
         let cfg = self.settings();
         let code = match e {
             UpErr::Timeout(_) => "upstream_timeout",
             _ => "upstream_error",
         };
         self.metrics.upstream_error(&up.model, code);
-        if up.health.on_failure(&e.message(), &cfg.breaker) {
+        if admission.failure(&e.message(), &cfg.breaker) {
             tracing::warn!(upstream = %up.id, model = %up.model, error = %e.message(), "upstream breaker opened");
             self.emit_upstream(up, "open", Some(e.message()));
         }
@@ -403,6 +405,7 @@ impl Core {
             metrics: Metrics::default(),
             events,
             queue: Queue::default(),
+            submit_gate: tokio::sync::Mutex::new(()),
             delivery_wake: Notify::new(),
             http,
             net: crate::net::NetPool::default(),

@@ -11,6 +11,8 @@ export function logView(container, { load, filename = 'log.txt', onClear, short 
   let lines = [];
   let paused = false;
   let pending = [];
+  let received = null;
+  let reloadOnResume = false;
   let minLevel = 0;
   let query = '';
   const body = h('div.logview__body', { class: short ? 'logview__body--short' : null, role: 'log', 'aria-live': 'off', tabindex: '0' });
@@ -30,7 +32,7 @@ export function logView(container, { load, filename = 'log.txt', onClear, short 
     h('div.logview',
       h('div.logview__bar', search, levels, pauseBtn,
         btn(t('Скачать'), { inline: true, kind: 'ghost', onClick: () => download(filename, lines.map(plain).join('\n')) }),
-        onClear ? btn(t('Очистить'), { inline: true, kind: 'ghost', onClick: async () => { await onClear(); lines = []; redraw(); } }) : null,
+        onClear ? btn(t('Очистить'), { inline: true, kind: 'ghost', onClick: clearLog }) : null,
         counter),
       body),
   );
@@ -100,9 +102,14 @@ export function logView(container, { load, filename = 'log.txt', onClear, short 
       if (lines.length > CAP) lines = lines.slice(-CAP);
       redraw();
     }
+    if (!p && reloadOnResume) reload();
   }
 
   function push(l) {
+    if (received) {
+      received.push(l);
+      if (received.length > CAP) received.shift();
+    }
     if (paused) {
       pending.push(l);
       if (pending.length > CAP) pending.shift();
@@ -121,12 +128,44 @@ export function logView(container, { load, filename = 'log.txt', onClear, short 
     counter.textContent = t('строк: {n}', { n: lines.length });
   }
 
-  if (load) {
-    load().then((ls) => {
-      lines = ls.slice(-CAP);
-      redraw();
-    }).catch(() => redraw());
-  } else redraw();
+  async function clearLog() {
+    await onClear();
+    received = null;
+    reloadOnResume = false;
+    lines = [];
+    pending = [];
+    setPaused(paused);
+    redraw();
+  }
 
-  return { push, destroy() {} };
+  async function reload() {
+    if (!load || paused) {
+      reloadOnResume = paused;
+      return;
+    }
+    reloadOnResume = false;
+    const live = received = [];
+    try {
+      const snapshot = await load();
+      if (live !== received) return;
+      if (paused) {
+        reloadOnResume = true;
+        return;
+      }
+      // Записи, пришедшие по SSE во время запроса, могут уже быть в снимке.
+      const inSnapshot = new Set(snapshot.map((l) => JSON.stringify(l)));
+      lines = [...snapshot, ...live.filter((l) => !inSnapshot.has(JSON.stringify(l)))].slice(-CAP);
+    } catch (_) { /* оставляем уже показанный журнал */ }
+    finally {
+      if (live === received) {
+        received = null;
+        if (!paused) redraw();
+      }
+    }
+  }
+
+  if (load) reload();
+  else redraw();
+
+  return { push, reload, destroy() { received = null; } };
 }

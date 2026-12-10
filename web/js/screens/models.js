@@ -76,10 +76,14 @@ export async function render(ctx) {
   root.append(hero(t('Модели'), t('Таблица маршрутизации: модель → апстримы со слотами.')), box, accts);
   if (locked) root.prepend(h('div.banner.banner--warn', h('span.banner__title', t('Модели заданы в MODELS_CONFIG')), t('Таблица читается из внешнего файла; правки в панели не действуют.')));
   let sparks = {};
-  try {
-    const s = await api('/admin/api/stats?range=1h&group=model');
-    for (const g of s.groups) sparks[g.key] = g.points.map((p) => p.jobs);
-  } catch (_) { /* без спарклайнов */ }
+  async function loadStats() {
+    try {
+      const s = await api('/admin/api/stats?range=1h&group=model');
+      if (!ctx.alive()) return;
+      sparks = Object.fromEntries(s.groups.map((g) => [g.key, g.points.map((p) => p.jobs)]));
+      paint();
+    } catch (_) { /* без спарклайнов */ }
+  }
 
   const paint = () => {
     const file = store.settings.file;
@@ -123,7 +127,9 @@ export async function render(ctx) {
   ctx.onDestroy(on('tick', paint));
   ctx.onDestroy(on('tick', paintAccounts));
   ctx.onDestroy(on('settings', paint));
+  ctx.onDestroy(on('resync', loadStats));
   if (ctx.params.get('new')) addModel(ctx);
+  await loadStats();
 }
 
 /**
@@ -565,16 +571,22 @@ async function renderModel(ctx, name) {
     )));
   }
 
+  const plots = [];
   async function paintCharts() {
     try {
       const s = await api('/admin/api/stats?range=1h&model=' + encodeURIComponent(name));
       if (!ctx.alive()) return;
-      clear(charts);
+      if (plots.length) {
+        for (const plot of plots) plot.update({ points: s.points });
+        return;
+      }
       const a = h('div');
       const b = h('div');
       charts.append(a, b);
-      lineChart(a, { title: t('Время ответа'), points: s.points, series: [{ key: 'lat_p50', label: 'p50', color: 'var(--tint)' }, { key: 'lat_p95', label: 'p95', color: 'var(--warn)', dash: true }], yFormat: fmt.ms });
-      barChart(b, { title: t('Задания'), points: s.points, series: [{ key: 'ok', label: t('успешно'), color: 'var(--ok)' }, { key: 'errors', label: t('ошибки'), color: 'var(--danger)' }] });
+      plots.push(
+        lineChart(a, { title: t('Время ответа'), points: s.points, series: [{ key: 'lat_p50', label: 'p50', color: 'var(--tint)' }, { key: 'lat_p95', label: 'p95', color: 'var(--warn)', dash: true }], yFormat: fmt.ms }),
+        barChart(b, { title: t('Задания'), points: s.points, series: [{ key: 'ok', label: t('успешно'), color: 'var(--ok)' }, { key: 'errors', label: t('ошибки'), color: 'var(--danger)' }] }),
+      );
     } catch (_) { /* без графиков */ }
   }
 
@@ -610,6 +622,8 @@ async function renderModel(ctx, name) {
   paintRuntime();
   paintCharts();
   ctx.onDestroy(on('tick', paintRuntime));
+  ctx.onDestroy(on('resync', paintCharts));
+  ctx.onDestroy(() => plots.forEach((plot) => plot.destroy()));
   if (locked) {
     for (const el of root.querySelectorAll('input, select, textarea, .switch__input')) el.disabled = true;
     root.prepend(callout(t('Таблица моделей задана в MODELS_CONFIG — здесь только просмотр.'), 'warn'));

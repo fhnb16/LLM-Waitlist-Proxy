@@ -192,7 +192,8 @@ impl Queue {
     }
 
     pub fn total_queued(&self) -> usize {
-        self.st.lock().index.len()
+        let st = self.st.lock();
+        st.index.len() + st.models.values().map(|m| m.sync.len()).sum::<usize>()
     }
 
     pub fn queued_in_chat(&self, chat_id: i64) -> u32 {
